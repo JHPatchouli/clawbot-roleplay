@@ -104,17 +104,52 @@ export function createProactive({
    * 「首次检查」几乎永远排不到，看上去就像功能没生效。
    * 先全部用分钟计算，最后只换算一次。
    */
-  function nextDelayMs(users = null) {
-    const loMin = Math.max(1, Math.min(720, Number(cfg().minGapMinutes ?? 60)))
+  function reminderKey(userId) {
+    return 'proactive:reminder:' + userId
+  }
+
+  function planKey(userId) {
+    return 'proactive:plan:' + userId
+  }
+
+  function readReminder(userId) {
+    const saved = readState(reminderKey(userId), null)
+    if (saved && typeof saved === 'object' && Number(saved.at) > 0) {
+      return { at: Number(saved.at), text: String(saved.text || '').slice(0, 200) }
+    }
+    const legacyAt = Number(readState('proactive:at:' + userId, 0)) || 0
+    return legacyAt > 0 ? { at: legacyAt, text: '' } : null
+  }
+
+  function dueReminders(ms, users) {
+    return (users || [])
+      .map((uid) => ({ uid, reminder: readReminder(uid) }))
+      .filter((item) => item.reminder && item.reminder.at <= ms)
+      .sort((a, b) => a.reminder.at - b.reminder.at)
+  }
+
+  function planFor(userId) {
+    const saved = readState(planKey(userId), null)
+    return saved && saved.mode === 'random' ? saved : null
+  }
+
+  function randomDelayMs() {
+    const loMin = Math.max(10, Math.min(720, Number(cfg().minGapMinutes ?? 60)))
     const hiMin = Math.max(loMin, Math.min(720, Number(cfg().maxGapMinutes ?? 240)))
-    // 夹到 [0,1]：Math.random() 本来就 <1，注入的 random 若给 1 要能取到**上限**（自检钉住了这条）
     const r = Math.min(1, Math.max(0, Number(random()) || 0))
-    let delay = Math.round((loMin + r * (hiMin - loMin)) * 60000)
-    // 「过 N 分钟再找我」要真的按时到：若有人预约了且比随机间隔更早，就按那个时间叫醒自己
+    return Math.round((loMin + r * (hiMin - loMin)) * 60000)
+  }
+
+  function nextDelayMs(users = null) {
+    const checkMin = Math.max(1, Math.min(30, Number(cfg().checkEveryMinutes ?? 5)))
+    let delay = checkMin * 60000
     const ms = now()
     for (const uid of users || (listUsers ? listUsers() : []) || []) {
-      const at = Number(readState('proactive:at:' + uid, 0)) || 0
-      if (at > ms && at - ms < delay) delay = at - ms
+      const reminder = readReminder(uid)
+      if (!reminder) continue
+      const wait = reminder.at - ms
+      if (wait <= 0) return 1000
+      if (wait < delay) delay = wait
     }
     return delay
   }
@@ -128,13 +163,16 @@ export function createProactive({
     if (!c.enabled) return '未开启'
     // 用户手动关过（`/proactive off`）→ 她自己不能翻回来，否则「回滚闸门」就形同虚设
     if (c.lockedByUser) return '他让我先安静一会儿（要恢复得他开口）'
-    if (inQuietHours(ms)) return '静默时段'
     const cap = Number(c.maxPerDay ?? 0)
     if (cap > 0 && firedToday(userId, ms) >= cap) return '今天已经主动说过 ' + cap + ' 次了'
-    const override = Number(readState('proactive:at:' + userId, 0)) || 0
-    if (override && ms < override) {
-      return '约好了再等 ' + Math.max(1, Math.round((override - ms) / 60000)) + ' 分钟'
+    const reminder = readReminder(userId)
+    const plan = planFor(userId)
+    if (!reminder && !plan) return '她还没有决定什么时候找你'
+    if (plan && !reminder) return null
+    if (reminder && ms < reminder.at) {
+      return '约好了再等 ' + Math.max(1, Math.round((reminder.at - ms) / 60000)) + ' 分钟'
     }
+    if (inQuietHours(ms)) return '静默时段'
     const last = Number(lastActivityAt ? lastActivityAt(userId) : 0) || 0
     const silenceMs = Number(c.minSilenceMinutes ?? 30) * 60000
     if (last && ms - last < silenceMs) {
@@ -212,13 +250,32 @@ export function createProactive({
       }
       next.enabled = true
     }
+    if (patch.mode === 'random') {
+      try {
+        store.set(planKey(userId), { mode: 'random' })
+      } catch (_) {}
+    }
+    if (patch.mode === 'scheduled' || patch.mode === 'off') {
+      try {
+        store.remove(planKey(userId))
+      } catch (_) {}
+    }
     if (patch.inMinutes !== undefined) {
       const v = num(patch.inMinutes)
+      const text = String(patch.reminder || patch.note || '').replace(/\s+/g, ' ').trim().slice(0, 200)
+      if (!text) {
+        return { ok: false, reason: '要写清到点提醒什么，不能只定时间', changed: {}, clamped, settings: settingsView() }
+      }
       if (v !== null) {
         const cl = Math.max(10, Math.min(720, Math.round(v)))
-        if (cl !== v) clamped.push('「过 N 分钟再找我」夹到 ' + cl + ' 分钟')
+        if (cl !== v) clamped.push('提醒时间夹到 ' + cl + ' 分钟')
+        const last = Number(lastActivityAt ? lastActivityAt(userId) : 0) || 0
+        const silenceMs = Number(c.minSilenceMinutes ?? 30) * 60000
+        const at = Math.max(now() + cl * 60000, Math.max(now(), last + silenceMs))
+        if (at !== now() + cl * 60000) clamped.push('距上次说话太近，已顺延到静默期结束后')
         try {
-          store.set('proactive:at:' + userId, now() + cl * 60000)
+          store.set(reminderKey(userId), { at, text })
+          store.remove('proactive:at:' + userId)
         } catch (_) {}
       }
     }
@@ -228,7 +285,11 @@ export function createProactive({
       } catch (_) {}
     }
     const changed = { ...next }
-    if (patch.inMinutes !== undefined) changed.nextInMinutes = Math.max(10, Math.min(720, Math.round(num(patch.inMinutes) || 0)))
+    if (patch.mode) changed.mode = patch.mode === 'random' ? 'random' : 'scheduled'
+    if (patch.inMinutes !== undefined) {
+      changed.nextInMinutes = Math.max(10, Math.min(720, Math.round(num(patch.inMinutes) || 0)))
+      if (patch.reminder || patch.note) changed.reminder = String(patch.reminder || patch.note).slice(0, 200)
+    }
     log.info('[proactive] 她改了设置：' + JSON.stringify(changed) + (clamped.length ? '（夹取：' + clamped.join('；') + '）' : ''))
     return { ok: true, changed, clamped, settings: settingsView() }
   }
@@ -258,13 +319,14 @@ export function createProactive({
       if (!cfg().enabled) {
         log.info('[proactive] 未开启，跳过本次（下次仍会检查）')
       } else {
-        for (const uid of users) {
-          const why = blockReason(uid, ms)
-          if (why) {
-            log.info('[proactive] 跳过 ' + short(uid) + '：' + why)
-            continue
-          }
-          const r = await fire(uid).catch((e) => ({ ok: false, reason: (e && e.message) || String(e) }))
+        const due = dueReminders(ms, users)
+        const randomUsers = users.filter((uid) => planFor(uid) && !blockReason(uid, ms))
+        const chosen = due[0] ? { uid: due[0].uid, hint: due[0].reminder.text || null } : randomUsers[0] ? { uid: randomUsers[0], hint: null } : null
+        if (!chosen) {
+          log.info('[proactive] 她还没有选择到点提醒或随机开口')
+        } else {
+          const uid = chosen.uid
+          const r = await fire(uid, chosen.hint).catch((e) => ({ ok: false, reason: (e && e.message) || String(e) }))
           if (r && r.ok) {
             writeState('proactive:fired:' + uid, {
               day: dayInTz(ms, tz()),
@@ -273,13 +335,14 @@ export function createProactive({
             })
             // 预约是一次性的：用过就清，否则会一直卡着下次的随机间隔
             try {
+              store.remove(reminderKey(uid))
               store.remove('proactive:at:' + uid)
+              if (!chosen.hint && planFor(uid)) store.set(reminderKey(uid), { at: ms + randomDelayMs(), text: '' })
             } catch (_) {}
             log.info('[proactive] 主动消息了：' + short(uid) + '（今天第 ' + (firedToday(uid, ms) + 1) + ' 次）')
           } else {
             log.warn('[proactive] 主动开口没成功：' + ((r && r.reason) || '未知'))
           }
-          break // 一次 tick 最多让一个人开口，避免几路模型调用挤在一起
         }
       }
     } catch (e) {
@@ -306,13 +369,9 @@ export function createProactive({
       const d = nextDelayMs()
       schedule(d)
       log.info(
-        '[proactive] 调度已启动：间隔 ' +
+        '[proactive] 调度已启动：每 ' +
           Math.round(d / 60000) +
-          ' 分钟后首次检查（随机范围 ' +
-          Number(cfg().minGapMinutes ?? 60) +
-          '~' +
-          Number(cfg().maxGapMinutes ?? 240) +
-          ' 分钟；每天最多 ' +
+          ' 分钟检查她选择的排程；每天最多 ' +
           Number(cfg().maxPerDay ?? 0) +
           ' 次；静默时段 ' +
           Number(cfg().quietFromHour ?? 23) +

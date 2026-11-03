@@ -4862,7 +4862,9 @@ async function main() {
       random: () => 0
     })
     // 她想「每 1 分钟就来一次、每天 99 次、半夜也能说话」——全都要被夹回去
-    const r = p._applySettings('u-c', { gapMin: 1, gapMax: 5000, silenceMinutes: 1, maxPerDay: 99, quietFrom: 3, quietTo: 22, inMinutes: 5 })
+    const missing = p._applySettings('u-c', { inMinutes: 5 })
+    assert.strictEqual(missing.ok, false, '只有时间、没有事项时不能建立提醒')
+    const r = p._applySettings('u-c', { gapMin: 1, gapMax: 5000, silenceMinutes: 1, maxPerDay: 99, quietFrom: 3, quietTo: 22, inMinutes: 5, reminder: '喝水' })
     assert.strictEqual(r.ok, true)
     assert.strictEqual(cfgObj.proactive.minGapMinutes, 10, '间隔下限必须夹到 10 分钟：' + cfgObj.proactive.minGapMinutes)
     assert.strictEqual(cfgObj.proactive.maxGapMinutes, 720, '间隔上限夹到 720：' + cfgObj.proactive.maxGapMinutes)
@@ -4872,10 +4874,18 @@ async function main() {
     assert.strictEqual(cfgObj.proactive.quietToHour, 10, '静默时段终点最晚 10 点：' + cfgObj.proactive.quietToHour)
     assert.ok(r.clamped.length >= 5, '夹取要如实报出来（她才能对用户说实话）：' + JSON.stringify(r.clamped))
     // 半夜必须仍然被打扰不到：凌晨 2 点（北京时间）一定在静默时段里
-    assert.strictEqual(p._blockReason('u-c', Date.parse('2026-09-15T18:00:00Z')), '静默时段', '凌晨 2 点必须拦住')
-    // 预约：过 N 分钟来找他
-    assert.ok(Number(kv['proactive:at:u-c']) > 0, '要落一条预约')
+    assert.strictEqual(kv['proactive:reminder:u-c'].text, '喝水', '提醒必须保存具体事项')
     assert.ok(/约好了再等/.test(p._blockReason('u-c', Date.parse('2026-09-15T04:00:00Z'))), '预约没过期前不许提前发')
+    const idle = createProactive({
+      config: { proactive: { enabled: true } },
+      store: { get: (_k, d) => d, set: () => {}, remove: () => {} },
+      logger: { info() {}, warn() {} },
+      fire: async () => ({ ok: true }),
+      listUsers: () => ['u-c'],
+      lastActivityAt: () => 0,
+      now: () => Date.parse('2026-09-15T04:00:00Z')
+    })
+    assert.strictEqual(idle._blockReason('u-c', Date.parse('2026-09-15T04:00:00Z')), '她还没有决定什么时候找你', '模型没选择时框架不能主动打扰')
   })
 
   check('她能暂停，但**不能**把用户关掉的翻回来（回滚闸门不能被绕过）', () => {

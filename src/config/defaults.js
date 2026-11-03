@@ -202,7 +202,8 @@ export const DEFAULT_CONFIG = {
     minGapMinutes: 60, // 随机间隔下限（分钟）
     maxGapMinutes: 240, // 上限；每次触发后重新随机
     minSilenceMinutes: 30, // 距上次说话至少这么久，刚聊完不来打扰
-    maxPerDay: 3, // 每天最多主动几次（0 = 不限）
+    maxPerDay: 6, // 框架兜底：每天最多主动几次（0 = 不限）
+    checkEveryMinutes: 5, // 检查模型选择的排程，不代表主动开口间隔
     quietFromHour: 23, // 静默时段（本地时区）：23 点到次日 9 点不开口
     quietToHour: 9,
     timeZone: 'Asia/Shanghai'

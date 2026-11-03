@@ -54,7 +54,11 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
       '· 不打扰时段 ' + s.quietFromHour + ' 点~' + s.quietToHour + ' 点；当前状态：' +
         (s.enabled ? '会主动找你' : '已暂停（要重新开始得他开口）')
     )
+    if (r.changed.mode === 'random') lines.push('· 已按你的选择改为随机开口')
+    if (r.changed.mode === 'scheduled') lines.push('· 已按你的选择改为只在定时事项到期时开口')
     if (r.changed.nextInMinutes) lines.push('· 约好了过 ' + r.changed.nextInMinutes + ' 分钟再找他')
+    if (r.changed.reminder) lines.push('· 到点要提醒：' + r.changed.reminder)
+    lines.push('· 安全边界：间隔 10~720 分钟，静默至少 10 分钟，每天最多 6 次，23 点到 9 点不打扰')
     if (r.clamped.length) lines.push('（你要的数值超出允许范围，系统夹成了：' + r.clamped.join('；') + '——回复时要说夹取后的值）')
     return lines.join('\n')
   }
@@ -154,7 +158,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
     {
       name: 'proactive',
       desc:
-        '调整「你会主动找对方说话」的节奏（没人跟你说话时，系统会按随机间隔让你先开口）。' +
+        '由你决定怎么找对方：mode=random 表示按随机间隔开口；mode=scheduled 配合 inMinutes 和 reminder 表示到点提醒具体事情。框架不替你做选择。' +
         '可改：间隔（gapMin/gapMax，分钟）、至少静默多久才开口（silenceMinutes）、每天最多几次（maxPerDay）、' +
         '不打扰的时段（quietFrom/quietTo，小时）、「过 N 分钟再找他」（inMinutes）、先安静一会儿（pause:true）。\n' +
         '⭐ **下面是硬边界**（写超了会被系统夹回去，以工具告诉你的最终值为准）：间隔 10~720 分钟、' +
@@ -163,6 +167,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
         '什么时候用：他说「别这么频繁」「晚点再找我」「今晚别吵我」这类话时；' +
         '改完要**如实说清你调成了什么**，值以工具返回为准，以工具返回值为准。',
       params: {
+        mode: { type: 'string', desc: 'random=随机开口；scheduled=只在定时事项到期时开口' },
         gapMin: { type: 'number', desc: '最短间隔（分钟，10~720）' },
         gapMax: { type: 'number', desc: '最长间隔（分钟，10~720）' },
         silenceMinutes: { type: 'number', desc: '至少静默多久才开口（≥10 分钟）' },
@@ -170,6 +175,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
         quietFrom: { type: 'number', desc: '不打扰时段的开始（小时，20~23）' },
         quietTo: { type: 'number', desc: '不打扰时段的结束（小时，6~10）' },
         inMinutes: { type: 'number', desc: '过多少分钟再来找他（10~720）' },
+        reminder: { type: 'string', desc: '到点要提醒的具体事情；设置 inMinutes 时必须填写' },
         pause: { type: 'boolean', desc: 'true = 先安静一会儿（暂停主动找他）' }
       },
       run: (a, _ctx, userCtx) => setProactive(a, userCtx || {})
