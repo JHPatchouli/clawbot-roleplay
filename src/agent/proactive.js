@@ -168,7 +168,8 @@ export function createProactive({
     const reminder = readReminder(userId)
     const plan = planFor(userId)
     if (!reminder && !plan) return '她还没有决定什么时候找你'
-    if (plan && !reminder) return null
+    // ⚠️ 这里不能因为「她选了随机」就直接放行：静默时段、夜间和最小间隔是框架兜底，
+    //    模型的选择只决定「什么时候想说话」，不能决定「能不能打扰」。
     if (reminder && ms < reminder.at) {
       return '约好了再等 ' + Math.max(1, Math.round((reminder.at - ms) / 60000)) + ' 分钟'
     }
@@ -437,7 +438,9 @@ export function createProactive({
     },
     // 自检用（纯函数，不碰定时器）
     _blockReason: blockReason,
+    _tick: tick,
     _nextDelayMs: nextDelayMs,
+    _randomDelayMs: randomDelayMs,
     _applySettings: applySettings,
     _dayInTz: (ms) => dayInTz(ms, tz()),
     _hourInTz: (ms) => hourInTz(ms, tz())

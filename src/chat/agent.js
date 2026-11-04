@@ -147,8 +147,11 @@ export function createAgent({ providers, tools, config, logger }) {
 
       rounds++
       if (native) {
-        // 原生：必须把 assistant 的 tool_calls 原样回传，否则服务商会报「tool_call_id 未匹配」
-        msgs = [...msgs, { role: 'assistant', content: out.text || '', tool_calls: out.rawToolCalls }]
+        // 原生：必须把 assistant 的 tool_calls 原样回传，否则服务商会报「tool_call_id 未匹配」。
+        // Responses 的思考模式还要求把 thought 一起带回去，所以保留原始 output 项。
+        const assistantTurn = { role: 'assistant', content: out.text || '', tool_calls: out.rawToolCalls }
+        if (Array.isArray(out.responseItems) && out.responseItems.length) assistantTurn.responseItems = out.responseItems
+        msgs = [...msgs, assistantTurn]
         for (const c of calls) {
           const t0 = Date.now()
           const r = await tools.run(c.name, c.args, userCtx)

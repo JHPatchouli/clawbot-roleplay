@@ -61,19 +61,93 @@ function toResponseTools(tools) {
 }
 
 export function responseInputSummary(input) {
-  const calls = new Set()
-  const outputs = new Set()
+  const callIds = []
+  const outputIds = []
+  let noIdCalls = 0
   for (const item of input || []) {
-    if (item?.type === 'function_call' && item.call_id) calls.add(item.call_id)
-    if (item?.type === 'function_call_output' && item.call_id) outputs.add(item.call_id)
+    if (item?.type === 'function_call') {
+      if (item.call_id) callIds.push(item.call_id)
+      else noIdCalls++
+    }
+    if (item?.type === 'function_call_output' && item.call_id) outputIds.push(item.call_id)
   }
+  const callSet = new Set(callIds)
+  const outputSet = new Set(outputIds)
   return {
     items: (input || []).length,
-    calls: calls.size,
-    outputs: outputs.size,
-    missing: [...calls].filter((id) => !outputs.has(id)),
-    orphan: [...outputs].filter((id) => !calls.has(id))
+    calls: callIds.length,
+    outputs: outputIds.length,
+    duplicateCalls: callIds.length - callSet.size,
+    duplicateOutputs: outputIds.length - outputSet.size,
+    noIdCalls,
+    missing: [...callSet].filter((id) => !outputSet.has(id)),
+    orphan: [...outputSet].filter((id) => !callSet.has(id))
   }
+}
+
+/**
+ * 把 Responses 输入修成服务商一定接受的形状。
+ *
+ * 线上反复出现 `No tool output found for tool call call_00_xxx`：服务商按 item 逐条配对，
+ * 只要有一个 function_call 没有紧随的 output，整个请求就 400。历史回放时同一个调用可能
+ * 重复出现，或某条结果在裁剪中丢失，所以发请求前强制三条不变量：
+ *   ① 每个 call_id 只保留一次 function_call；
+ *   ② 每个 function_call 后面紧跟且只跟一条 output（缺失的补占位）；
+ *   ③ 孤立的 output 直接丢弃。
+ */
+export function sanitizeResponseInput(input) {
+  const kept = []
+  const outputs = new Map()
+  const seenCalls = new Set()
+  let droppedCalls = 0
+  let droppedOutputs = 0
+  let droppedNoId = 0
+  for (const item of input || []) {
+    if (item?.type === 'function_call') {
+      const id = item.call_id
+      if (!id) {
+        droppedNoId++
+        continue
+      }
+      if (seenCalls.has(id)) {
+        droppedCalls++
+        continue
+      }
+      seenCalls.add(id)
+      kept.push({ kind: 'call', item, id })
+      continue
+    }
+    if (item?.type === 'function_call_output') {
+      const id = item.call_id
+      if (!id || outputs.has(id)) {
+        droppedOutputs++
+        continue
+      }
+      outputs.set(id, item)
+      continue
+    }
+    kept.push({ kind: 'other', item })
+  }
+  const repaired = []
+  let filled = 0
+  for (const entry of kept) {
+    repaired.push(entry.item)
+    if (entry.kind !== 'call') continue
+    const known = outputs.get(entry.id)
+    if (known) {
+      repaired.push(known)
+      outputs.delete(entry.id)
+      continue
+    }
+    filled++
+    repaired.push({
+      type: 'function_call_output',
+      call_id: entry.id,
+      output: '（这次工具没有返回结果，无法继续使用它的输出）'
+    })
+  }
+  droppedOutputs += outputs.size
+  return { input: repaired, stats: { droppedCalls, droppedNoId, droppedOutputs, filled } }
 }
 
 function toResponseContent(content, role) {
@@ -99,13 +173,33 @@ export function toResponseInput(messages) {
       input.push({ type: 'function_call_output', call_id: message.call_id || message.tool_call_id, output: String(message.content || '') })
       continue
     }
-    for (const call of message?.tool_calls || []) {
-      input.push({
-        type: 'function_call',
-        call_id: call.call_id || call.id,
-        name: call.function?.name,
-        arguments: call.function?.arguments || '{}'
-      })
+    // 思考模式下服务商要求把上一轮的 thought 也带回去，否则工具调用会被当成
+    // 「没有对应输出」（线上表现为 No tool output found for tool call xxx）。
+    if (Array.isArray(message?.responseItems) && message.responseItems.length) {
+      for (const item of message.responseItems) {
+        if (!item || typeof item !== 'object') continue
+        if (item.type === 'reasoning') {
+          input.push({ ...item })
+          continue
+        }
+        if (item.type === 'function_call') {
+          input.push({
+            type: 'function_call',
+            call_id: item.call_id || item.id,
+            name: item.name,
+            arguments: item.arguments || '{}'
+          })
+        }
+      }
+    } else {
+      for (const call of message?.tool_calls || []) {
+        input.push({
+          type: 'function_call',
+          call_id: call.call_id || call.id,
+          name: call.function?.name,
+          arguments: call.function?.arguments || '{}'
+        })
+      }
     }
     if (message?.content) {
       const role = message.role === 'tool' ? 'user' : message.role
@@ -142,6 +236,8 @@ export function fromResponse(data, model) {
     .join('')
   const calls = output.filter((item) => item?.type === 'function_call')
   const raw = calls.map((call) => ({ id: call.call_id || call.id, call_id: call.call_id || call.id, type: 'function', function: { name: call.name, arguments: call.arguments || '{}' } }))
+  // 下一轮要把 thought 原样带回去，所以留下原始 output 项（只要 reasoning 与 function_call）
+  const responseItems = output.filter((item) => item?.type === 'reasoning' || item?.type === 'function_call')
   const rawUsage = data?.usage
   const usage = rawUsage
     ? {
@@ -156,6 +252,7 @@ export function fromResponse(data, model) {
     reasoning: reasoning.trim(),
     toolCalls: normalizeToolCalls(raw),
     rawToolCalls: raw,
+    responseItems,
     usage: normalizeUsage(usage),
     model: data?.model || model,
     finishReason: data?.status === 'incomplete' ? 'length' : data?.status || null
@@ -198,9 +295,14 @@ export async function chatCompletion({
     Object.assign(body, requestExtra)
   }
   if (extra?.apiMode === 'responses') {
+    // 先修配对再发：服务商只要看到一个没有工具结果的 function_call 就整单 400，
+    // 不能指望上游历史一定干净。
+    const sanitized = sanitizeResponseInput(toResponseInput(messages))
+    const repaired = sanitized.stats.droppedCalls + sanitized.stats.droppedNoId + sanitized.stats.droppedOutputs + sanitized.stats.filled
+    if (repaired > 0) console.warn('[responses] 已修正工具调用配对 ' + JSON.stringify(sanitized.stats))
     const responseBody = {
       model,
-      input: toResponseInput(messages),
+      input: sanitized.input,
       stream: false,
       reasoning: { effort: extra.thinking?.type === 'disabled' ? 'none' : extra.reasoning_effort || 'high' }
     }
@@ -210,10 +312,21 @@ export async function chatCompletion({
     if (Array.isArray(tools) && tools.length) responseBody.tools = toResponseTools(tools)
     if (model === 'deepseek-v4-pro') responseBody.tools = [...(responseBody.tools || []), { type: 'web_search' }]
     const summary = responseInputSummary(responseBody.input)
-    if (summary.missing.length || summary.orphan.length) {
-      throw new Error('Responses 工具调用配对不完整：' + JSON.stringify(summary))
+    if (summary.missing.length || summary.orphan.length || summary.duplicateCalls || summary.duplicateOutputs || summary.noIdCalls) {
+      throw new Error('Responses 工具调用配对修复失败：' + JSON.stringify(summary))
     }
     const data = await request(`${normalize(baseUrl).replace(/\/v1$/i, '')}/responses`, { apiKey, body: responseBody })
+      .catch((err) => {
+        // 400 时把我们以为的配对形状打进日志：这类问题是间歇性的，复现一次很贵。
+        try {
+          console.warn('[responses] 请求失败 ' + JSON.stringify({
+            summary: responseInputSummary(responseBody.input),
+            reasoning: responseBody.input.filter((x) => x?.type === 'reasoning').length,
+            error: String((err && err.message) || err).slice(0, 300)
+          }))
+        } catch (_) {}
+        throw err
+      })
     return fromResponse(data, model)
   }
   const data = await request(`${normalize(baseUrl)}/chat/completions`, { apiKey, body })

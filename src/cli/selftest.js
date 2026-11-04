@@ -28,7 +28,7 @@ import { createAgent, parseToolCall, stripToolJson, isToolsUnsupportedError, UNT
 import { getCurrentCharacter, getCurrentCharacterId, setCurrentCharacterId } from '../roleplay/character.js'
 import { getTriggeredLore } from '../roleplay/lorebook.js'
 import { Channel } from '../channel/channel.js'
-import { fromResponse, normalizeUsage, responseInputSummary, toResponseInput } from '../providers/client.js'
+import { fromResponse, normalizeUsage, responseInputSummary, sanitizeResponseInput, toResponseInput } from '../providers/client.js'
 import { createProviders, isEmptySpeech, parseMaxTokensLimit } from '../providers/index.js'
 import { outputTokenLimit, DEFAULT_MAX_OUTPUT_TOKENS, effectiveMaxTokens } from '../providers/catalog.js'
 import { createUsageMeter } from '../usage.js'
@@ -144,6 +144,56 @@ async function main() {
     assert.deepStrictEqual(summary.missing, [])
     assert.deepStrictEqual(summary.orphan, [])
     assert.ok(!JSON.stringify(input).includes('fc_output_item'))
+  })
+
+  check('Responses API：脏历史要修成合法配对，不能靠服务商报错', () => {
+    const dirty = [
+      { role: 'user', content: '发图' },
+      { type: 'function_call', call_id: 'call_00_a', name: 'send_file', arguments: '{}' },
+      { type: 'function_call', call_id: 'call_00_a', name: 'send_file', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_00_a', output: '已发送' },
+      { type: 'function_call_output', call_id: 'call_00_a', output: '已发送' },
+      { type: 'function_call', call_id: 'call_00_b', name: 'proactive', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_00_orphan', output: '没有对应调用' }
+    ]
+    const { input, stats } = sanitizeResponseInput(dirty)
+    const summary = responseInputSummary(input)
+    assert.strictEqual(summary.duplicateCalls, 0)
+    assert.strictEqual(summary.duplicateOutputs, 0)
+    assert.deepStrictEqual(summary.missing, [])
+    assert.deepStrictEqual(summary.orphan, [])
+    for (let i = 0; i < input.length; i++) {
+      if (input[i].type !== 'function_call') continue
+      const next = input[i + 1]
+      assert.ok(next && next.type === 'function_call_output' && next.call_id === input[i].call_id,
+        '调用后面必须紧跟同名结果：' + JSON.stringify(input.slice(i, i + 2)))
+    }
+    assert.strictEqual(stats.droppedCalls, 1)
+    assert.strictEqual(stats.filled, 1)
+  })
+
+  check('Responses API：思考模式下 thought 要原样回传', () => {
+    const parsed = fromResponse({
+      status: 'completed',
+      output: [
+        { type: 'reasoning', id: 'rs_1', encrypted_content: 'ENC' },
+        { type: 'function_call', id: 'fc_1', call_id: 'call_00_x', name: 'send_file', arguments: '{}' },
+        { type: 'message', content: [{ type: 'output_text', text: '好' }] }
+      ]
+    }, 'deepseek-flash')
+    assert.strictEqual(parsed.responseItems.length, 2, 'reasoning 与 function_call 都要留下')
+    const input = toResponseInput([
+      { role: 'user', content: '发图' },
+      { role: 'assistant', content: parsed.text, tool_calls: parsed.rawToolCalls, responseItems: parsed.responseItems },
+      { role: 'tool', call_id: 'call_00_x', content: '已发送' }
+    ])
+    const thought = input.find((x) => x.type === 'reasoning')
+    assert.ok(thought, 'thought 必须回传，否则服务商匹配不到工具结果')
+    assert.strictEqual(thought.encrypted_content, 'ENC')
+    const summary = responseInputSummary(sanitizeResponseInput(input).input)
+    assert.deepStrictEqual(summary.missing, [])
+    assert.deepStrictEqual(summary.orphan, [])
+    assert.strictEqual(summary.calls, 1, '同一次调用不能因为回放原始项而重复声明')
   })
 
   console.log('\n【1】分段条数上限（prepare failed 的直接成因）')
@@ -4652,7 +4702,8 @@ async function main() {
           ...over
         }
       }
-      const kv = { ...state }
+      // 模型已经把节奏选成随机，否则框架会以「她还没决定」为由拒绝开口
+      const kv = { 'proactive:plan:u-p': { mode: 'random' }, ...state }
       const p = createProactive({
         config: cfgObj,
         store: { get: (k, d) => (k in kv ? kv[k] : d), set: (k, v) => { kv[k] = v } },
@@ -4680,7 +4731,7 @@ async function main() {
     // ④ 刚聊过
     const recent = createProactive({
       config: { proactive: { enabled: true, minSilenceMinutes: 30, quietFromHour: 23, quietToHour: 9 } },
-      store: { get: () => null, set: () => {} },
+      store: { get: (k, d) => (k === 'proactive:plan:u-p' ? { mode: 'random' } : d), set: () => {} },
       logger: { info() {}, warn() {} },
       fire: async () => ({ ok: true }),
       listUsers: () => ['u-p'],
@@ -4694,7 +4745,8 @@ async function main() {
     // ⑤ 都满足 → 放行；随机间隔落在配置区间内
     const ok = mk()
     assert.strictEqual(ok._blockReason('u-p', Date.parse('2026-09-15T04:00:00Z')), null)
-    assert.strictEqual(ok._nextDelayMs(), 30 * 60000, 'random=0 时应取下限')
+    assert.strictEqual(ok._randomDelayMs(), 30 * 60000, 'random=0 时随机间隔取下限')
+    assert.strictEqual(ok._nextDelayMs(), 5 * 60000, '检查间隔固定 5 分钟，不跟随机节奏走')
     const mid = createProactive({
       config: { proactive: { enabled: true, minGapMinutes: 30, maxGapMinutes: 120 } },
       store: { get: () => null, set: () => {} },
@@ -4704,7 +4756,7 @@ async function main() {
       lastActivityAt: () => 0,
       random: () => 1
     })
-    assert.strictEqual(mid._nextDelayMs(), 120 * 60000, 'random=1 时应取上限')
+    assert.strictEqual(mid._randomDelayMs(), 120 * 60000, 'random=1 时随机间隔取上限')
   })
 
   await checkAsync('真发一条：历史里只多「她那句」+ 模型空回复不发 + 标签被剥', async () => {

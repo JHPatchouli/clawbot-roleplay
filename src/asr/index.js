@@ -111,7 +111,7 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
   /**
    * 默认解码器：动态 import，没装就是 null（不抛，让可用性检查去如实回答）。
    * ⚠️ **失败不进缓存**：一开始失败就把结果永久记住的话，事后装上 silk-wasm
-   * 也得重启服务才能生效（实际运行中出现过：装在 /repo/server 而不是运行目录 /app，
+   * 也得重启服务才能生效（实际运行中出现过：解码器装在另一份代码副本里、不是运行目录，
    * 修好路径后发现进程仍然说「没装解码器」）。所以失败时把缓存放回去，下次再试。
    */
   async function defaultLoadCodec() {
