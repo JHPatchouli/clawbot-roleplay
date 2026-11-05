@@ -3,8 +3,23 @@
  * DeepSeek 与硅基流动共用此实现，差异仅在能力参数（见 catalog.js）。
  */
 
+import fs from 'node:fs'
+
 function normalize(baseUrl) {
   return String(baseUrl || '').replace(/\/+$/, '')
+}
+
+/**
+ * Responses 协议诊断。
+ *
+ * 这类问题是间歇性的（同一段代码多次里错一次），而常规日志只看得到最终那句
+ * 「模型调用失败」，看不到实际发出去的形状，所以单独落一个文件便于对照。
+ */
+function protocolLog(line) {
+  try {
+    const file = process.env.RESPONSES_DEBUG_LOG || 'responses-debug.log'
+    fs.appendFileSync(file, new Date().toISOString() + ' ' + line + '\n')
+  } catch (_) {}
 }
 
 async function request(url, { apiKey, method = 'POST', body, timeout = 120000 } = {}) {
@@ -175,6 +190,11 @@ export function toResponseInput(messages) {
     }
     // 思考模式下服务商要求把上一轮的 thought 也带回去，否则工具调用会被当成
     // 「没有对应输出」（线上表现为 No tool output found for tool call xxx）。
+    //
+    // 但**不能只回放原始项**：原始项里若只有思考、没有调用（或调用项被过滤掉），
+    // 就会出现「声明了调用、input 里却没有」的情况，服务商同样会拒。
+    // 所以原始项回放之后，再用 tool_calls 把缺的调用补齐（同编号只补一次）。
+    const declared = new Set()
     if (Array.isArray(message?.responseItems) && message.responseItems.length) {
       for (const item of message.responseItems) {
         if (!item || typeof item !== 'object') continue
@@ -183,23 +203,26 @@ export function toResponseInput(messages) {
           continue
         }
         if (item.type === 'function_call') {
+          const id = item.call_id || item.id
+          if (id) declared.add(String(id))
           input.push({
             type: 'function_call',
-            call_id: item.call_id || item.id,
+            call_id: id,
             name: item.name,
             arguments: item.arguments || '{}'
           })
         }
       }
-    } else {
-      for (const call of message?.tool_calls || []) {
-        input.push({
-          type: 'function_call',
-          call_id: call.call_id || call.id,
-          name: call.function?.name,
-          arguments: call.function?.arguments || '{}'
-        })
-      }
+    }
+    for (const call of message?.tool_calls || []) {
+      const id = call.call_id || call.id
+      if (id && declared.has(String(id))) continue
+      input.push({
+        type: 'function_call',
+        call_id: id,
+        name: call.function?.name,
+        arguments: call.function?.arguments || '{}'
+      })
     }
     if (message?.content) {
       const role = message.role === 'tool' ? 'user' : message.role
@@ -299,7 +322,7 @@ export async function chatCompletion({
     // 不能指望上游历史一定干净。
     const sanitized = sanitizeResponseInput(toResponseInput(messages))
     const repaired = sanitized.stats.droppedCalls + sanitized.stats.droppedNoId + sanitized.stats.droppedOutputs + sanitized.stats.filled
-    if (repaired > 0) console.warn('[responses] 已修正工具调用配对 ' + JSON.stringify(sanitized.stats))
+    if (repaired > 0) protocolLog('[responses] 已修正工具调用配对 ' + JSON.stringify(sanitized.stats))
     const responseBody = {
       model,
       input: sanitized.input,
@@ -315,18 +338,34 @@ export async function chatCompletion({
     if (summary.missing.length || summary.orphan.length || summary.duplicateCalls || summary.duplicateOutputs || summary.noIdCalls) {
       throw new Error('Responses 工具调用配对修复失败：' + JSON.stringify(summary))
     }
-    const data = await request(`${normalize(baseUrl).replace(/\/v1$/i, '')}/responses`, { apiKey, body: responseBody })
-      .catch((err) => {
-        // 400 时把我们以为的配对形状打进日志：这类问题是间歇性的，复现一次很贵。
-        try {
-          console.warn('[responses] 请求失败 ' + JSON.stringify({
-            summary: responseInputSummary(responseBody.input),
-            reasoning: responseBody.input.filter((x) => x?.type === 'reasoning').length,
-            error: String((err && err.message) || err).slice(0, 300)
-          }))
-        } catch (_) {}
-        throw err
-      })
+    const endpoint = `${normalize(baseUrl).replace(/\/v1$/i, '')}/responses`
+    let data
+    try {
+      data = await request(endpoint, { apiKey, body: responseBody })
+    } catch (err) {
+      const message = String((err && err.message) || err)
+      // 思考模式协议不兼容时的兜底：服务商要求把上一轮思考原样带回来，
+      // 但只要有一轮拿不到（空思考 / 项类型变了 / 历史被裁剪），整轮就废掉，
+      // 用户看到的是「模型调用失败」。工具其实已经执行过了，没理由让回复消失。
+      // 所以这类 400 自动关掉思考再发一次——这一轮一定能说完。
+      if (/reasoning_(text|content).{0,40}must be passed back/i.test(message)) {
+        const relaxed = {
+          ...responseBody,
+          reasoning: { effort: 'none' },
+          input: responseBody.input.filter((item) => item?.type !== 'reasoning')
+        }
+        protocolLog('[responses] 思考回传被拒，已关闭思考重试一次：' + message.slice(0, 160))
+        data = await request(endpoint, { apiKey, body: relaxed })
+        return fromResponse(data, model)
+      }
+      protocolLog('[responses] 请求失败 ' + JSON.stringify({
+        types: responseBody.input.map((x) => x?.type || x?.role),
+        reasoning: responseBody.input.filter((x) => x?.type === 'reasoning').length,
+        summary: responseInputSummary(responseBody.input),
+        error: message.slice(0, 300)
+      }))
+      throw err
+    }
     return fromResponse(data, model)
   }
   const data = await request(`${normalize(baseUrl)}/chat/completions`, { apiKey, body })

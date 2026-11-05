@@ -28,7 +28,7 @@ import { createAgent, parseToolCall, stripToolJson, isToolsUnsupportedError, UNT
 import { getCurrentCharacter, getCurrentCharacterId, setCurrentCharacterId } from '../roleplay/character.js'
 import { getTriggeredLore } from '../roleplay/lorebook.js'
 import { Channel } from '../channel/channel.js'
-import { fromResponse, normalizeUsage, responseInputSummary, sanitizeResponseInput, toResponseInput } from '../providers/client.js'
+import { chatCompletion, fromResponse, normalizeUsage, responseInputSummary, sanitizeResponseInput, toResponseInput } from '../providers/client.js'
 import { createProviders, isEmptySpeech, parseMaxTokensLimit } from '../providers/index.js'
 import { outputTokenLimit, DEFAULT_MAX_OUTPUT_TOKENS, effectiveMaxTokens } from '../providers/catalog.js'
 import { createUsageMeter } from '../usage.js'
@@ -170,6 +170,45 @@ async function main() {
     }
     assert.strictEqual(stats.droppedCalls, 1)
     assert.strictEqual(stats.filled, 1)
+  })
+
+  await checkAsync('思考回传被拒时自动关闭思考重试一次（这一轮不能凭空消失）', async () => {
+    const seen = []
+    const original = globalThis.fetch
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      seen.push(body)
+      if (seen.length === 1) {
+        return new Response(JSON.stringify({
+          error: { message: 'The `reasoning_text` in the thinking mode must be passed back' }
+        }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({
+        status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: '好' }] }]
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    try {
+      const out = await chatCompletion({
+        baseUrl: 'https://api.example.invalid/v1',
+        apiKey: 'sk-selftest',
+        model: 'deepseek-flash',
+        messages: [
+          { role: 'user', content: '今晚十点提醒我' },
+          { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', call_id: 'call_1', type: 'function', function: { name: 'proactive', arguments: '{}' } }], responseItems: [{ type: 'reasoning', id: 'rs_1', content: [{ type: 'reasoning_text', text: '想了想' }] }] },
+          { role: 'tool', call_id: 'call_1', content: '已排到 22:00' }
+        ],
+        maxTokens: 100,
+        extra: { apiMode: 'responses', reasoning_effort: 'high' }
+      })
+      assert.strictEqual(seen.length, 2, '必须自动重试一次，实际请求 ' + seen.length + ' 次')
+      assert.strictEqual(seen[1].reasoning.effort, 'none', '第二次要关掉思考')
+      assert.ok(!seen[1].input.some((x) => x.type === 'reasoning'), '关闭思考后不能带思考项')
+      assert.deepStrictEqual(seen[1].input.filter((x) => x.type === 'function_call').map((x) => x.call_id), ['call_1'], '工具调用与结果要照旧保留')
+      assert.strictEqual(out.text, '好', '重试成功就要正常返回')
+    } finally {
+      globalThis.fetch = original
+    }
   })
 
   check('Responses API：思考模式下 thought 要原样回传', () => {
