@@ -45,6 +45,123 @@ function hourInTz(ms, tz) {
   }
 }
 
+/** 本地时区的年月日时分（用来把「今晚十点」换算成时间戳）*/
+function partsInTz(ms, tz) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23'
+    }).formatToParts(new Date(ms))
+    const get = (t) => Number((parts.find((p) => p.type === t) || {}).value)
+    return { y: get('year'), m: get('month'), d: get('day'), h: get('hour'), min: get('minute') }
+  } catch (_) {
+    const d = new Date(ms)
+    return { y: d.getFullYear(), m: d.getMonth() + 1, d: d.getDate(), h: d.getHours(), min: d.getMinutes() }
+  }
+}
+
+/** 该时区在 ms 时刻相对 UTC 的偏移（毫秒）*/
+function tzOffsetMs(ms, tz) {
+  const p = partsInTz(ms, tz)
+  return Date.UTC(p.y, p.m - 1, p.d, p.h, p.min) - (ms - (ms % 60000))
+}
+
+/**
+ * 把「几点」解析成时间戳（按角色所在时区）。
+ *
+ * 为什么需要：用户说的是「今晚十点」，而工具原本只收「过 N 分钟」，模型得自己换算。
+ * 实际出现过「嘴上答应、没落库」：回了「今晚十点我会提醒你」，但工具没被调用。
+ *
+ * 支持：`22:00`、`22`、`晚上十点`、`十一点半`、`明天早上八点`、`后天晚上八点`、
+ * `2026-11-04 22:00`、`11-04 22:00`。
+ * @returns {number|null} 绝对时间戳；认不出来返回 null
+ */
+export function parseAtTime(input, { tz = 'Asia/Shanghai', nowMs = Date.now() } = {}) {
+  const raw = String(input || '').trim()
+  if (!raw) return null
+  const cn = raw
+    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[：]/g, ':')
+    .replace(/[．]/g, '.')
+    // 「十点」「十一点」这类得先换成阿拉伯数字，否则后面的数字解析全部落空
+    .replace(/[零一二两三四五六七八九十]+/g, (m) => {
+      const map = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }
+      if (m === '十') return '10'
+      const idx = m.indexOf('十')
+      if (idx === -1) return String(map[m] ?? '')
+      const high = idx === 0 ? 1 : (map[m[0]] ?? 0)
+      const lowStr = m.slice(idx + 1)
+      const low = lowStr ? (map[lowStr] ?? 0) : 0
+      return String(high * 10 + low)
+    })
+  // 「十一点半」→「11点30分」：先补上「半」，否则会被当成整点
+  const cnHalf = cn.replace(/点半/g, '点30分')
+  let s = cnHalf.replace(/凌晨|早上|上午|中午|下午|傍晚|晚上|夜里|今晚|明晚|今早|明早/g, ' ').replace(/\s+/g, ' ').trim()
+  const pmHint = /下午|傍晚|晚上|夜里|今晚|明晚/.test(cnHalf)
+  const amHint = /凌晨|早上|上午|今早|明早/.test(cnHalf)
+  s = s.replace(/点|時|时/g, ':').replace(/分/g, '').replace(/\s*:\s*$/, '')
+  const datePart = /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s)
+  const shortDate = /(?:^|\s)(\d{1,2})-(\d{1,2})(?=\s|$)/.exec(s)
+  const timePart = /(\d{1,2})(?::(\d{1,2}))?/.exec(s.replace(/(\d{4}-\d{1,2}-\d{1,2})/, '').replace(/(\d{1,2}-\d{1,2})/, ''))
+  if (!timePart) return null
+  let h = Number(timePart[1])
+  const min = Number(timePart[2] || 0)
+  if (!Number.isFinite(h) || h < 0 || h > 24 || !Number.isFinite(min) || min < 0 || min > 59) return null
+  if (pmHint && h < 12) h += 12
+  if (amHint && h === 12) h = 0
+  if (h === 24) h = 0
+
+  // 「明天早上八点」这类前缀：不识别会当成今天，凌晨说话时就差一天
+  const dayOffset = /大后天/.test(cnHalf) ? 3 : /后天/.test(cnHalf) ? 2 : /明天|明早|明晚/.test(cnHalf) ? 1 : 0
+
+  const base = partsInTz(nowMs, tz)
+  let y = base.y
+  let m = base.m
+  let d = base.d + dayOffset
+  if (datePart) {
+    y = Number(datePart[1])
+    m = Number(datePart[2])
+    d = Number(datePart[3])
+  } else if (shortDate) {
+    m = Number(shortDate[1])
+    d = Number(shortDate[2])
+    if (m < base.m || (m === base.m && d < base.d)) y += 1
+  }
+  // 先按「该时区的本地时间」拼成 UTC 数字，再减掉时区偏移 → 真正的 UTC 时间戳
+  const naive = Date.UTC(y, m - 1, d, h, min)
+  let guess = naive - tzOffsetMs(nowMs, tz)
+  guess = naive - tzOffsetMs(guess, tz)
+  if (!datePart && !shortDate && !dayOffset && guess <= nowMs) {
+    // 只给了时间且已经过了 → 指明天
+    const next = Date.UTC(y, m - 1, d + 1, h, min)
+    let g2 = next - tzOffsetMs(nowMs, tz)
+    g2 = next - tzOffsetMs(g2, tz)
+    return g2
+  }
+  return guess
+}
+
+/** 本地时区的可读时间（回执用，让模型能如实说「几点」）*/
+function labelInTz(ms, tz) {
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz,
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23'
+    }).format(new Date(ms))
+  } catch (_) {
+    return new Date(ms).toISOString()
+  }
+}
+
 /** 短 uid（日志用） */
 const short = (u) => String(u || '').slice(0, 10) + '…'
 
@@ -261,6 +378,45 @@ export function createProactive({
         store.remove(planKey(userId))
       } catch (_) {}
     }
+    let scheduledAt = 0
+    if (patch.atTime !== undefined && patch.atTime !== null && patch.atTime !== '') {
+      const text = String(patch.reminder || patch.note || '').replace(/\s+/g, ' ').trim().slice(0, 200)
+      if (!text) {
+        return { ok: false, reason: '要写清到点提醒什么，不能只定时间', changed: {}, clamped, settings: settingsView() }
+      }
+      const ms0 = now()
+      const target = parseAtTime(patch.atTime, { tz: tz(), nowMs: ms0 })
+      if (!target) {
+        return { ok: false, reason: '没看懂这个时间（可以写 22:00，或「晚上十点」）', changed: {}, clamped, settings: settingsView() }
+      }
+      let at = Math.max(target, ms0 + 60000)
+      if (target < ms0 + 60000) clamped.push('这个时间已经过了，按一分钟后排')
+      // 上限 24 小时：早上说「今晚十点」就有十几小时，12 小时会把承诺提前掉
+      const cap = ms0 + 24 * 3600000
+      if (at > cap) {
+        at = cap
+        clamped.push('提醒最多排 24 小时内，已夹到 24 小时后')
+      }
+      const last = Number(lastActivityAt ? lastActivityAt(userId) : 0) || 0
+      const silenceMs = Number(c.minSilenceMinutes ?? 30) * 60000
+      const earliest = Math.max(ms0, last + silenceMs)
+      if (at < earliest) {
+        at = earliest
+        clamped.push('距上次说话太近，已顺延到静默期结束后')
+      }
+      // 落在不打扰时段 → 顺延到静默结束（不能默默丢掉，也不能被 12/24 小时上限截断）
+      if (inQuietHours(at)) {
+        let t = at
+        for (let i = 0; i < 96 && inQuietHours(t); i++) t += 15 * 60000
+        at = t
+        clamped.push('这个时间在不打扰时段，已顺延到 ' + labelInTz(at, tz()))
+      }
+      try {
+        store.set(reminderKey(userId), { at, text })
+        store.remove('proactive:at:' + userId)
+      } catch (_) {}
+      scheduledAt = at
+    }
     if (patch.inMinutes !== undefined) {
       const v = num(patch.inMinutes)
       const text = String(patch.reminder || patch.note || '').replace(/\s+/g, ' ').trim().slice(0, 200)
@@ -278,6 +434,7 @@ export function createProactive({
           store.set(reminderKey(userId), { at, text })
           store.remove('proactive:at:' + userId)
         } catch (_) {}
+        scheduledAt = at
       }
     }
     if (Object.keys(next).length) {
@@ -286,6 +443,10 @@ export function createProactive({
       } catch (_) {}
     }
     const changed = { ...next }
+    if (scheduledAt) {
+      changed.atTime = scheduledAt
+      changed.atLabel = labelInTz(scheduledAt, tz())
+    }
     if (patch.mode) changed.mode = patch.mode === 'random' ? 'random' : 'scheduled'
     if (patch.inMinutes !== undefined) {
       changed.nextInMinutes = Math.max(10, Math.min(720, Math.round(num(patch.inMinutes) || 0)))

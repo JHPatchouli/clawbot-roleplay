@@ -56,6 +56,10 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
     )
     if (r.changed.mode === 'random') lines.push('· 已按你的选择改为随机开口')
     if (r.changed.mode === 'scheduled') lines.push('· 已按你的选择改为只在定时事项到期时开口')
+    if (r.changed.atLabel) {
+      lines.push('· 已排到 ' + r.changed.atLabel + '（本地时间），到点会提醒')
+      lines.push('· 可以说「到点我会提醒你」了——这句话现在已经真的生效')
+    }
     if (r.changed.nextInMinutes) lines.push('· 约好了过 ' + r.changed.nextInMinutes + ' 分钟再找他')
     if (r.changed.reminder) lines.push('· 到点要提醒：' + r.changed.reminder)
     lines.push('· 安全边界：间隔 10~720 分钟，静默至少 10 分钟，每天最多 6 次，23 点到 9 点不打扰')
@@ -158,7 +162,10 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
     {
       name: 'proactive',
       desc:
-        '由你决定怎么找对方：mode=random 表示按随机间隔开口；mode=scheduled 配合 inMinutes 和 reminder 表示到点提醒具体事情。框架不替你做选择。' +
+        '由你决定怎么找对方：mode=random 表示按随机间隔开口；mode=scheduled 配合 reminder 和 atTime（或 inMinutes）表示到点提醒具体事情。框架不替你做选择。\n' +
+        '⭐ **只要说了一个具体时间要提醒对方（比如「今晚十点叫你」），就必须调用这个工具。**' +
+        '只说不用工具，那个提醒永远不会发生。直接用 atTime 写那个时间（例如 atTime="22:00"、「晚上十点」、「十一点半」都可以），不要自己换算成分钟；' +
+        '最远排 24 小时内，落在不打扰时段会自动顺延到早上。' +
         '可改：间隔（gapMin/gapMax，分钟）、至少静默多久才开口（silenceMinutes）、每天最多几次（maxPerDay）、' +
         '不打扰的时段（quietFrom/quietTo，小时）、「过 N 分钟再找他」（inMinutes）、先安静一会儿（pause:true）。\n' +
         '⭐ **下面是硬边界**（写超了会被系统夹回去，以工具告诉你的最终值为准）：间隔 10~720 分钟、' +
@@ -174,8 +181,9 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
         maxPerDay: { type: 'number', desc: '每天最多主动几次（1~6）' },
         quietFrom: { type: 'number', desc: '不打扰时段的开始（小时，20~23）' },
         quietTo: { type: 'number', desc: '不打扰时段的结束（小时，6~10）' },
+        atTime: { type: 'string', desc: '到点的时间，支持 22:00 / 晚上十点 / 十一点半 / 2026-11-05 22:00；与 inMinutes 二选一' },
         inMinutes: { type: 'number', desc: '过多少分钟再来找他（10~720）' },
-        reminder: { type: 'string', desc: '到点要提醒的具体事情；设置 inMinutes 时必须填写' },
+        reminder: { type: 'string', desc: '到点要提醒的具体事情；设置 atTime 或 inMinutes 时必须填写' },
         pause: { type: 'boolean', desc: 'true = 先安静一会儿（暂停主动找他）' }
       },
       run: (a, _ctx, userCtx) => setProactive(a, userCtx || {})

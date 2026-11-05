@@ -48,7 +48,7 @@ import { createArchiveTools } from '../tools/archive.js'
 import { buildZip, readZip, crc32, isSafeEntryName, normalizeEntryName, decodeEntryName } from '../tools/zip.js'
 import { enqueue, pruneOutbox, readOutbox, takeFor, OUTBOX_MAX_AGE_MS } from '../util/outbox.js'
 import { messageTime, toExtractText, messageFingerprint } from '../chat/history.js'
-import { createProactive } from '../agent/proactive.js'
+import { createProactive, parseAtTime } from '../agent/proactive.js'
 import { registerProactiveCommands } from '../commands/proactive.js'
 import {
   MEMORY_EXTRACT_SYSTEM,
@@ -4974,6 +4974,51 @@ async function main() {
     const pause = p._applySettings('u-l', { pause: true })
     assert.strictEqual(pause.ok, true)
     assert.strictEqual(cfgObj.proactive.enabled, false)
+  })
+
+  check('「今晚十点」这种绝对时间要能直接排，不用她换算成分钟', () => {
+    const tz = 'Asia/Shanghai'
+    const beijing = (h, mi) => Date.UTC(2026, 10, 4, h - 8, mi)
+    const nowMs = beijing(17, 6)
+    const at2200 = parseAtTime('22:00', { tz, nowMs })
+    assert.strictEqual(at2200, beijing(22, 0), '22:00 要落在当天北京 22 点')
+    assert.strictEqual(parseAtTime('晚上十点', { tz, nowMs }), at2200, '「晚上十点」与 22:00 等价')
+    assert.strictEqual(parseAtTime('22', { tz, nowMs }), at2200, '只写 22 也认得')
+    assert.strictEqual(parseAtTime('晚上十一点半', { tz, nowMs }), beijing(23, 30), '「十一点半」要解析成 23:30')
+    const earlyMorning = beijing(3, 0)
+    assert.strictEqual(parseAtTime('明天早上八点', { tz, nowMs: earlyMorning }), Date.UTC(2026, 10, 5, 0, 0), '凌晨说「明天」要指次日')
+    assert.strictEqual(parseAtTime('后天晚上八点', { tz, nowMs: earlyMorning }), Date.UTC(2026, 10, 6, 12, 0), '「后天」要多加一天')
+    assert.strictEqual(parseAtTime('22:00', { tz, nowMs: beijing(23, 30) }), Date.UTC(2026, 10, 5, 14, 0), '过了点就指明天')
+    assert.strictEqual(parseAtTime('乱写', { tz, nowMs }), null, '认不出来要返回 null，不能瞎猜')
+  })
+
+  await checkAsync('绝对时间也受边界约束：24 小时上限、夜间顺延、已过按一分钟后', async () => {
+    const tz = 'Asia/Shanghai'
+    const now = Date.UTC(2026, 10, 4, 9, 6) // 北京 17:06
+    const kv = {}
+    const p = createProactive({
+      config: { proactive: { enabled: true, minSilenceMinutes: 10, maxPerDay: 6, quietFromHour: 23, quietToHour: 9, timeZone: tz } },
+      store: { get: (k, d) => (k in kv ? kv[k] : d), set: (k, v) => { kv[k] = v }, remove: (k) => delete kv[k] },
+      logger: { info() {}, warn() {} },
+      fire: async () => ({ ok: true }),
+      listUsers: () => ['u-t'],
+      lastActivityAt: () => 0,
+      now: () => now
+    })
+    const ok = p._applySettings('u-t', { atTime: '22:00', reminder: '早点睡' })
+    assert.strictEqual(ok.ok, true)
+    assert.strictEqual(kv['proactive:reminder:u-t'].at, Date.UTC(2026, 10, 4, 14, 0), '当天 22 点不能被上限夹掉')
+    assert.strictEqual(kv['proactive:reminder:u-t'].text, '早点睡')
+    assert.ok(/11\/04/.test(ok.changed.atLabel), '回执要给可读时间：' + ok.changed.atLabel)
+    const night = p._applySettings('u-t', { atTime: '02:00', reminder: '看球' })
+    assert.strictEqual(night.ok, true)
+    assert.ok(kv['proactive:reminder:u-t'].at >= Date.UTC(2026, 10, 5, 1, 0), '夜间提醒要往后推')
+    assert.ok(night.clamped.some((x) => x.includes('不打扰时段')), '要如实告知被顺延')
+    const past = p._applySettings('u-t', { atTime: '09:00', reminder: '晚了' })
+    assert.strictEqual(past.ok, true)
+    assert.ok(kv['proactive:reminder:u-t'].at > now, '不能排到过去')
+    const far = p._applySettings('u-t', { atTime: '2026-11-07 22:00', reminder: '太久' })
+    assert.ok(far.clamped.some((x) => x.includes('24 小时')), '要夹到 24 小时内')
   })
 
   await checkAsync('proactive 工具：回执以**最终值**为准（夹取后必须如实说）', async () => {
