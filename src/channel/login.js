@@ -64,8 +64,7 @@ async function loginCycle({ cfg, logger, dataDir, store, page, localTokens }) {
       status: 'wait',
       message: '等待扫码',
       qrcodeContent: content,
-      qrImageUrl: makeQrImageUrl(content),
-      revision: token
+      qrImageUrl: makeQrImageUrl(content)
     })
 
     let verifyCode = ''

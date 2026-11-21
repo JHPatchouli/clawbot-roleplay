@@ -17,6 +17,10 @@ export function resolveEmbedding(providerStore, config) {
 }
 
 export function isEmbeddingReady(providerStore, config) {
+  // 显式关闭（`embedding.enabled = false`）——用于「这家欠费/不想再花钱」时**彻底停掉**，
+  // 而不是留着 key 每轮去打一次 402：那样既要等超时、又会把日志刷满，
+  // 而且外部看是「明明失败了却还在一直请求」。
+  if (config.embedding && config.embedding.enabled === false) return false
   const e = resolveEmbedding(providerStore, config)
   return Boolean(e && e.apiKey && e.baseUrl && e.model)
 }

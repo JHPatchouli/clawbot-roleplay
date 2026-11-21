@@ -1,7 +1,7 @@
 /**
  * 委托结果回传（后台委托的「后续」）。
  *
- * 设计要求：「委托 agent 干活时可以挂起后台跑，同时回复微信，然后任务执行完成就
+ * 2026-09-16 用户要求：「委托 agent 干活时可以挂起后台跑，同时回复微信，然后任务执行完成就
  * callback 处理后续的」。于是 `delegate_task` 变成**立刻回执**，真正的结果走这里。
  *
  * 为什么不是「干完直接把结果文本发出去」：
@@ -109,6 +109,7 @@ export function createFollowup({ services, channel }) {
       const userCtx = {
         userId,
         characterId: character ? character.id : null,
+        character,
         sessionId: sid,
         contextToken: channel.lastTokenFor?.(userId) || null,
         sent: { count: 0 },

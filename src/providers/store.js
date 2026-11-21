@@ -82,7 +82,7 @@ export class ProviderStore {
         ...cur,
         ...cfg,
         thinking: { ...cur.thinking, ...(cfg.thinking || {}) },
-        // 占位值 '***' 不覆盖真实 key
+        // 脱敏值 '***' 不覆盖真实 key
         apiKey: cfg.apiKey && cfg.apiKey !== '***' ? cfg.apiKey : cur.apiKey
       }
       n++
@@ -91,7 +91,7 @@ export class ProviderStore {
     return n
   }
 
-  /** 导出（默认省略 API Key） */
+  /** 导出（默认脱敏 API Key） */
   export({ withSecrets = false } = {}) {
     const clone = structuredClone(this.data)
     if (!withSecrets) {

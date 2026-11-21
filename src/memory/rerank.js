@@ -1,9 +1,9 @@
 /**
  * 记忆重排（Rerank）：粗排召回来的一批候选，用专门的 rerank 模型按「与当前这句话的相关度」重排。
  *
- * 为什么需要：
+ * 为什么需要（2026-09-12，学自 AstrBot 的长期记忆实现）：
  *   向量/BM25 都是「先算好向量再比距离」的粗排，对「这条记忆到底帮不帮得上这一轮」判断很粗；
- *   rerank 模型是 query+doc 一起过一遍，精度明显更高。同类框架 的检索链就是
+ *   rerank 模型是 query+doc 一起过一遍，精度明显更高。AstrBot 的检索链就是
  *   混合召回 → rerank → 取 Top-K。
  *
  * 三条设计约束：
@@ -30,6 +30,8 @@ export function resolveRerank(providerStore, config) {
 }
 
 export function isRerankReady(providerStore, config) {
+  // 与 embedding 同理：显式关闭后就完全不去请求（欠费场景不该每轮白跑一次）
+  if (config.rerank && config.rerank.enabled === false) return false
   const r = resolveRerank(providerStore, config)
   return Boolean(r && r.apiKey && r.baseUrl && r.model)
 }
@@ -51,6 +53,7 @@ export function createReranker({ providerStore, config, logger }) {
      * @returns {Promise<Array<{index:number, score:number}>|null>} null = 没重排
      */
     async rank(query, documents) {
+      if (config.rerank && config.rerank.enabled === false) return null
       const r = resolveRerank(providerStore, config)
       if (!r || !r.apiKey || !r.baseUrl || !r.model) return null
       const docs = Array.isArray(documents) ? documents : []

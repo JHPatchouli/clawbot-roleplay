@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
  *
  * ⚠️ 关于「只保留最后 MAX_TURNS 条」：这一层的**长度是恒定的**，
  * 所以任何「用 list().length 当进度水位线」的写法在窗口满之后都会**永久卡死**
- * 。
+ * （2026-09-17 记忆抽取就是这么停掉的，见 commands/router.js 的 scheduleMemoryExtract）。
  * 要记进度就用 messageFingerprint()，不要用长度或下标。
  */
 const MAX_TURNS = 40
@@ -61,7 +61,7 @@ export function messageTime(m) {
   return Number.isFinite(t) && t > 0 ? t : null
 }
 
-/** 时间前缀：`[19:37] `；没有可信时间就什么都不加 */
+/** 时间前缀：`[2026-07-28 19:37] `；没有可信时间就什么都不加 */
 function timeTag(ms) {
   const p = (n) => String(n).padStart(2, '0')
   const d = new Date(ms)
@@ -72,15 +72,15 @@ function timeTag(ms) {
  * 把消息拼成「抽取器要看的」对话文本。
  *
  * 为什么要带时间：不带的话抽取器根本看不到时间，只能靠正文猜——
- * 曾经生成过「凌晨一点多」这种无从核实的时间。带上之后，“昨天/下周”
- * 这类相对说法才有锚点可换算（照 同类框架 的「时间转换」规矩）。
+ * 实测写出过「凌晨一点多」这种无从核实的时间。带上之后，“昨天/下周”
+ * 这类相对说法才有锚点可换算（照 AstrBot 的「时间转换」规矩）。
  * 时间不可信的消息**不加前缀**，免得它把导入时刻当成发生时间。
  * @returns {{ text: string, from: number|null, to: number|null }}
  */
 export function toExtractText(messages, { maxChars = 0 } = {}) {
   let list = (Array.isArray(messages) ? messages : []).filter((m) => m && String(m.content ?? m.text ?? '').trim())
   // 超长时按**消息**粒度裁尾，而不是直接切字符串：
-  // 直接切会把 `[19:37] ` 前缀切掉一半、或留下半句话，
+  // 直接切会把 `[2026-07-28 19:37] ` 前缀切掉一半、或留下半句话，
   // 抽取器会把残缺内容当成完整事实。
   if (maxChars > 0) {
     let total = 0

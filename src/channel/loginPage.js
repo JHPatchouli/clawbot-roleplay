@@ -7,17 +7,25 @@
  */
 import http from 'node:http'
 
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
+/**
+ * 页面上所有动态内容都要转义。
+ *
+ * 虽然只绑 127.0.0.1，但二维码内容与状态消息来自外部（微信服务端 / 通道），
+ * 直接拼进 HTML 就等于把「别人给的字」当代码执行。本机浏览器同样会被打。
+ */
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[c])
 }
 
 function pageHtml(state) {
   const img = state.qrImageUrl
-    ? `<img src="${state.qrImageUrl}" alt="QR" width="280" height="280"/>`
+    ? `<img src="${esc(state.qrImageUrl)}" alt="QR" width="280" height="280"/>`
     : '<p>二维码生成中…</p>'
   const verifyBlock =
     state.status === 'need_verifycode'
@@ -28,22 +36,21 @@ function pageHtml(state) {
       : ''
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>ClawBot 登录</title>
+<title>ChinoAI · ClawBot 登录</title>
 <style>body{font-family:-apple-system,Segoe UI,sans-serif;max-width:520px;margin:40px auto;padding:0 16px}
 img{border:1px solid #eee;border-radius:12px}h1{font-size:18px}.s{color:#666}code{word-break:break-all;font-size:12px}</style>
 </head><body>
-<h1>ClawBot 扫码登录</h1>
-<p class="s">状态：<b id="st">${escapeHtml(state.status)}</b> <span id="msg">${escapeHtml(state.message || '')}</span></p>
+<h1>ChinoAI · ClawBot 扫码登录</h1>
+<p class="s">状态：<b id="st">${esc(state.status)}</b> ${esc(state.message || '')}</p>
 ${img}
 ${verifyBlock}
 <p class="s">用手机微信扫码并按提示确认。二维码内容：</p>
-<code id="qr-content">${escapeHtml(state.qrcodeContent || '-')}</code>
+<code>${esc(state.qrcodeContent || '-')}</code>
 <script>
-const revision = ${JSON.stringify(state.revision || '')};
 setInterval(async () => {
   try {
     const r = await fetch('/status.json'); const j = await r.json();
-    if (j.revision !== revision || j.status !== document.getElementById('st').textContent) location.reload();
+    if (j.status !== document.getElementById('st').textContent) location.reload();
   } catch (e) {}
 }, 2000);
 </script>
@@ -51,7 +58,7 @@ setInterval(async () => {
 }
 
 export function createLoginPage({ host = '127.0.0.1', port = 8080, logger } = {}) {
-  let state = { status: 'starting', message: '', qrcodeContent: null, qrImageUrl: null, revision: '' }
+  let state = { status: 'starting', message: '', qrcodeContent: null, qrImageUrl: null }
   let verifyResolver = null
 
   const server = http.createServer((req, res) => {
@@ -62,12 +69,15 @@ export function createLoginPage({ host = '127.0.0.1', port = 8080, logger } = {}
     }
     if (req.method === 'GET' && req.url.startsWith('/status.json')) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-      res.end(JSON.stringify({ status: state.status, message: state.message, revision: state.revision || '' }))
+      res.end(JSON.stringify({ status: state.status, message: state.message }))
       return
     }
     if (req.method === 'POST' && req.url.startsWith('/verify')) {
       let body = ''
-      req.on('data', (c) => (body += c))
+      req.on('data', (c) => {
+        // 配对码只有几位数字：给个体上限，避免任何来源往内存里塞东西
+        if (body.length < 8192) body += c
+      })
       req.on('end', () => {
         const code = new URLSearchParams(body).get('code') || ''
         if (verifyResolver) {

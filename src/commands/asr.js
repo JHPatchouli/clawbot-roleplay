@@ -32,7 +32,7 @@ export function registerAsrCommands(router) {
           configStore.set({ asr: { diarize: { notify: nv === 'on' } } })
           return reply(
             nv === 'on'
-              ? '已开启：多人语音会在她的上下文里多一句提醒。⚠️ 这个人数会误报（单人短句被判成 3 人），确认可靠再用。'
+              ? '已开启：多人语音会在她的上下文里多一句提醒。⚠️ 实测这个人数会误报（单人短句被判成 3 人），确认可靠再用。'
               : '已关闭：人数只显示在 /asr last 与验证回执里，不写进对话。'
           )
         }
@@ -67,6 +67,16 @@ export function registerAsrCommands(router) {
         const s = asr.status()
         const warn = s.providerOk ? '' : '\n⚠️ 服务商不可用：' + s.providerReason
         return reply('语音识别模型已换成：' + m + '\n（改完立即生效，下次收到语音就用它）' + warn)
+      }
+
+      if (sub === 'provider') {
+        const id = String(a || '').trim()
+        if (!id) return reply('用法：/asr provider <服务商 id>\n当前：' + asr.status().provider + '\n（id 见 /provider）')
+        configStore.set({ asr: { provider: id } })
+        const s = asr.status()
+        // 换家之后模型名可能要换（DeepSeek 不需要模型名，OpenAI 兼容家必需）
+        const note = id === 'deepseek' ? '\nDeepSeek 的识别接口不吃模型名（语种自动识别），/asr model 的设置会被忽略。' : '\n别家需要模型名：/asr model <模型名>'
+        return reply('语音识别服务商已换成：' + id + (s.providerOk ? '（有密钥）' : '\n⚠️ ' + s.providerReason) + note)
       }
 
       if (sub === 'last') {
@@ -118,7 +128,7 @@ export function registerAsrCommands(router) {
       } else {
         lines.push('· 最近一条：还没收到过语音')
       }
-      lines.push('', '/asr on|off　/asr mode probe|chat　/asr model <模型名>　/asr last　/asr test')
+      lines.push('', '/asr on|off　/asr mode probe|chat　/asr provider <id>　/asr model <模型名>　/asr last　/asr test')
       return reply(lines.join('\n'))
     }
   })

@@ -56,7 +56,8 @@ export function parseToolCall(text, knownNames) {
  * 用途：在本轮给 userCtx 打一个污点标记，下游工具（remember / file_write 这类**会产生持久副作用**的）
  * 据此盖「来源」章 —— 不阻止她做，只是让结果**永远带着出处**。
  *
- * 使用结构标记而不是内容检查：内容检查需要持续枚举变体，而本轮调用过哪些工具是代码已知的事实。
+ * ⭐ 为什么是「结构标记」而不是「内容检查」：内容检查是黑名单，永远追不上变体
+ *   （参见 2026-09-27 注入边界伪造那轮的教训）。而「本轮调过哪些工具」是**代码知道的事实**。
  */
 export const UNTRUSTED_TOOLS = new Set(['web_fetch', 'web_search', 'delegate_task'])
 
@@ -83,12 +84,14 @@ export function createAgent({ providers, tools, config, logger }) {
   async function runOnce({ messages, maxTokens, temperature, native, knownNames, onRound, userCtx }) {
     const character = userCtx?.character || null
     const catalog = tools.skillCatalog?.(character)
-    const skillNote = catalog ? '\n\n【可用技能】需要具体做法时主动调用 use_skill：\n' + catalog : ''
-    const promptIndex = messages.findLastIndex((message) => message?.role === 'system')
-    let msgs = messages.map((message, index) => (
-      index === promptIndex && skillNote ? { ...message, content: String(message.content || '') + skillNote } : message
-    ))
-    if (!native) msgs = [...msgs, { role: 'system', content: tools.promptBlock(character) }]
+    const skillMessage = catalog
+      ? { role: 'system', content: '【可用技能】需要具体做法时主动调用 use_skill：\n' + catalog }
+      : null
+    const promptMessage = native ? null : { role: 'system', content: tools.promptBlock(character) }
+    const insertion = [skillMessage, promptMessage].filter(Boolean)
+    const firstNonSystem = messages.findIndex((message) => message?.role !== 'system')
+    const at = firstNonSystem === -1 ? messages.length : firstNonSystem
+    let msgs = [...messages.slice(0, at), ...insertion, ...messages.slice(at)]
     const max = maxRounds()
     let rounds = 0
     // 工具调用轨迹：随结果返回，由上层存进会话，供 /cot 查看
@@ -127,11 +130,11 @@ export function createAgent({ providers, tools, config, logger }) {
 
       if (rounds >= max) {
         logger?.warn(`工具调用已达上限 ${max} 轮，要求模型直接作答`)
-        // ⚠️ 收尾这一条**绝不能**再把 out.rawToolCalls 回传：
+        // ⚠️ 收尾这一条**绝不能**再把 out.rawToolCalls 回传（2026-09-16 线上 400）：
         //    那批工具我们**不打算执行**（已经到上限了），可只要 assistant 消息带了 tool_calls，
         //    服务商就要求后面紧跟每条 tool_call 的 tool 响应 —— 缺了就直接拒绝：
         //    「An assistant message with 'tool_calls' must be followed by tool messages responding
-        //      to each 'tool_call_id'」（表现为一句「⚠️ 模型调用失败：模型接口 400」）。
+        //      to each 'tool_call_id'」（用户看到的是一句「⚠️ 模型调用失败：模型接口 400」）。
         //    所以连 tool_calls 一起丢掉，只留它已经说出口的那点文本 + 一句催促。
         const nudge = '已达工具调用上限，请直接基于已知信息作答，不要再调用工具。'
         const tail = native

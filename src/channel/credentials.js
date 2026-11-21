@@ -1,6 +1,6 @@
 /**
  * 登录凭据持久化（data/credentials.json，权限 0600）。
- * 保存后重启免扫码；凭据含 bot_token。
+ * 保存后重启免扫码；凭据含 bot_token，严禁提交到版本库。
  */
 import fs from 'node:fs'
 import path from 'node:path'

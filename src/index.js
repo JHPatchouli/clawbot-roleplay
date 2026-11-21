@@ -57,9 +57,18 @@ async function main() {
   const store = new JsonStore(path.join(DATA_DIR, 'store.json'))
 
   const releaseLock = acquireLock(path.join(DATA_DIR, 'server.lock'), logger)
-  logger.info(`ClawBot 服务端启动（dataDir=${DATA_DIR}）`)
+  logger.info(`ChinoAI ClawBot 服务端启动（dataDir=${DATA_DIR}）`)
   logger.info(`代码戳：${sourceStamp(path.dirname(fileURLToPath(import.meta.url)))}`)
   if (process.env.BUILD_SHA) logger.info(`构建版本：${process.env.BUILD_SHA}`)
+
+  // 命令访问控制：没配白名单时**必须**提醒，否则「任何人都能改 Key / 导出密钥」这件事
+  // 会一直无声存在，直到真出事才发现。
+  const allowedIds = (configStore.get().security?.allowedUserIds || []).filter(Boolean)
+  if (allowedIds.length) {
+    logger.info(`命令白名单已启用：${allowedIds.length} 个用户（其他人只能普通聊天）`)
+  } else {
+    logger.warn('命令白名单未配置：任何能给它发消息的人都能执行 /key set、/export providers full 等配置命令。建议在 config.security.allowedUserIds 填入自己的用户 ID（/whoami 可查）。')
+  }
 
   let credentials = loadCredentials(DATA_DIR)
   if (credentials) {

@@ -71,10 +71,10 @@ const fail = (reason) => {
 /**
  * 统一收尾出口。
  *
- * ⚠️ 为什么失败也要走这里：实际运行中出现过——跑到 maxTurns 上限时，框架**抛错**结束，
- *   原来的 catch 只回一句「运行失败」，把已经收集到的工具调用、产物、部分结论全部丢掉了。
- *   调用方只看到「它什么都没做」，而实际上它可能已经下载了文件、写了报表。
- *   失败路径也要保留已经收集到的诊断信息。
+ * ⚠️ 为什么失败也要走这里：线上踩过——跑到 maxTurns 上限时，框架**抛错**结束，
+ *   我原来的 catch 只回一句「运行失败」，把已经收集到的工具调用、产物、部分结论全部丢掉了。
+ *   上层（和用户）只看到「它什么都没做」，而实际上它可能已经下载了文件、写了报表。
+ *   **失败路径上的诊断信息绝不能丢**（与 chatJson 那次教训同一条）。
  */
 const emit = (payload) => {
   process.stdout.write('\n' + RESULT_MARK + JSON.stringify(payload) + '\n')
@@ -104,8 +104,8 @@ async function main() {
     return fail('加载 SDK 失败：' + e.message)
   }
 
-  // 指向「Anthropic 兼容」的第三方端点（DeepSeek /anthropic 可用）。
-  // 几个 *MODEL* 变量都要给：运行时会用较小模型处理标题和摘要，
+  // 指向「Anthropic 兼容」的第三方端点（实测 DeepSeek /anthropic 可用）。
+  // 几个 *MODEL* 变量都要给：框架内部会用「小模型」去做标题/摘要之类的杂活，
   // 不覆盖就会去请求 anthropic.com 的 haiku，在第三方端点上必然 404。
   const env = {
     PATH: process.env.PATH || '',
@@ -121,7 +121,7 @@ async function main() {
     ANTHROPIC_DEFAULT_HAIKU_MODEL: String(req.model || ''),
     ANTHROPIC_DEFAULT_SONNET_MODEL: String(req.model || ''),
     ANTHROPIC_DEFAULT_OPUS_MODEL: String(req.model || ''),
-    // 隐私/噪声：关闭非必要的外部上报
+    // 隐私/噪声：别把探针数据发去 anthropic
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     DISABLE_TELEMETRY: '1',
     DISABLE_ERROR_REPORTING: '1',
@@ -216,7 +216,7 @@ async function main() {
     const aborted = ac.signal.aborted
     // 撞到 maxTurns 时框架是**抛错**结束的，而它抛的那句话里带着真实轮数
     // （"Reached maximum number of turns (8)"）——不解析出来，日志里只能显示「往返=?」，
-    // 实际运行中就曾经出错了：明明跑了 8 轮，看起来像「一轮都没跑」。
+    // 线上实测就踩到了：明明跑了 8 轮，看起来像「一轮都没跑」。
     const hitMax = /maximum number of turns \((\d+)\)/i.exec(String((e && e.message) || ''))
     // 把已经拿到的工具调用 / 部分结论 / 产物一起交回去（见 emit 的注释）
     return finish({
@@ -250,7 +250,7 @@ async function main() {
     turns: result.num_turns ?? null,
     ms: result.duration_ms ?? Date.now() - started,
     // ⚠️ cost_usd 是按 **Anthropic 价目表**估的，我们跑在 DeepSeek 上，这个数**不能信**；
-    // 实际用量看 usage（input/output tokens）
+    // 真实开销请看 usage（input/output tokens）
     costUsd: result.total_cost_usd ?? null,
     usage: result.usage || null,
     error: result.subtype === 'success' && !result.is_error ? null : result.subtype || 'error'

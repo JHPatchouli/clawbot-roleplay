@@ -134,12 +134,12 @@ function parseMs(v) {
 /**
  * 会话导出兼容层：把历史上出现过的两种外形拍平成同一种内部结构。
  *
- * 为什么要它：会话导出实际有两种外形——
- *   ① 本项目 ClawBot：{ kind:'app-session', session:{name}, messages:[{role,content,reasoning}] }
+ * 为什么要它（2026-09-14 踩过）：会话导出实际有两种外形——
+ *   ① 本项目 ClawBot：{ kind:'chinoai-session', session:{name}, messages:[{role,content,reasoning}] }
  *      —— 消息在**顶层**
- *   ② 主分支 / Web 端：{ format:'app-session', session:{ name, createdAt, messages:[{role,text,time}] } }
+ *   ② 主分支 / Web 端：{ format:'chinoai-session', session:{ name, createdAt, messages:[{role,text,time}] } }
  *      —— 消息**嵌在 session 里**，而且正文叫 text 不叫 content
- * `detectKind` 两种都认得出来（都返回 app-session），但导入器只实现了 ①，
+ * `detectKind` 两种都认得出来（都返回 chinoai-session），但导入器只实现了 ①，
  * 于是 ② 会走到「等待导入 → 暂不支持导入该类型」。凡是「识别通过、导入落空」的分歧，
  * 都要在这一层抹平，不能指望调用方各自记得两套字段名。
  */
@@ -181,7 +181,7 @@ export function previewImport(obj) {
 
   if (kind === 'settings') return { kind, label: kindLabel(kind), counts: { 设置: 1 }, preview: { characters: [] } }
   if (kind === 'providers') return { kind, label: kindLabel(kind), counts: { Provider: Object.keys(obj.providers || {}).length }, preview: { characters: [] } }
-  if (kind === 'session' || kind === 'app-session') {
+  if (kind === 'session' || kind === 'chinoai-session') {
     // 两种外形都归一成 kind:'session'，让调用方只认一种
     const s = normalizeSessionPayload(obj)
     const users = s.messages.filter((m) => m.role === 'user').length
@@ -238,7 +238,7 @@ export function applyImport(store, obj, { mode = 'merge', userId = null } = {}) 
     // 记忆例外：只有导入文件**确实带了记忆**时才清。
     // 理由：记忆是聊出来的累积经验，不属于角色卡/快照的配置内容；
     // 而角色卡里 memories 一贯是空的，按旧逻辑会把累积的记忆连带清空
-    // 。
+    // （2026-09-12 踩过：重新导入一次角色卡，17 条记忆全没了，且不可恢复）。
     // 需要显式清空记忆请用 /mem clear。
     for (const name of COLLECTIONS) {
       if (name === 'memories' && !p.data.memories.length) continue
@@ -293,7 +293,7 @@ export function exportSnapshot(store, userId = null) {
       .list()
       .map(({ shared, ...rest }) => rest)
   }
-  return { app: 'demo', kind: 'roleplay-snapshot', version: 1, exportedAt: Date.now(), data }
+  return { app: 'chinoai', kind: 'roleplay-snapshot', version: 1, exportedAt: Date.now(), data }
 }
 
 /** 把嵌套对象拍平成 { 'a.b': value } */

@@ -1,12 +1,12 @@
 /**
- * 主动消息的调度器：**随机时间由角色先发送消息**。
+ * 「她主动开口」的调度器：**随机时间由她先说话**（2026-09-27 用户要求）。
  *
  * 为什么单独一个模块：这是唯一一条「没有人跟她说话」的发起路径，风险集中在三件事上——
  * 打扰过头、把正常回复搞挂、事后关不掉。所以设计上是三条硬约束：
  *
  *  ① **默认关**（`config.proactive.enabled`），`/proactive off` 可在线关掉，关掉即不再排定时器；
  *  ② 能不能开口是**纯函数**决定的（静默时段 / 每日上限 / 距上次说话够久 / 随机间隔范围），
- *     条件判断是纯函数，测试可以直接断言；
+ *     自检可以直接断言，不用等真实定时器；
  *  ③ 定时器 `unref()`（不阻止进程退出）、整轮包 try（出错只记日志）——
  *     **绝不允许影响正常回复链路**。
  *
@@ -65,20 +65,20 @@ function partsInTz(ms, tz) {
   }
 }
 
-/** 该时区在 ms 时刻相对 UTC 的偏移（毫秒）*/
+/** 该时区在 ms 时刻相对 UTC 的偏移（毫秒，东八区为正）*/
 function tzOffsetMs(ms, tz) {
   const p = partsInTz(ms, tz)
   return Date.UTC(p.y, p.m - 1, p.d, p.h, p.min) - (ms - (ms % 60000))
 }
 
 /**
- * 把「几点」解析成时间戳（按角色所在时区）。
+ * 把「几点」解析成时间戳（**按角色所在时区**）。
  *
- * 为什么需要：用户说的是「今晚十点」，而工具原本只收「过 N 分钟」，模型得自己换算。
- * 实际出现过「嘴上答应、没落库」：回了「今晚十点我会提醒你」，但工具没被调用。
+ * 为什么要这个：用户说的是「今晚十点」，而工具原来只收「过 N 分钟」，
+ * 模型得自己换算——线上真的因此出现「嘴上答应、没落库」（2026-11-04）：
+ * 她回「好，今晚十点我会提醒你」，但工具调用 0 次，22 点自然什么也没发生。
  *
- * 支持：`22:00`、`22`、`晚上十点`、`十一点半`、`明天早上八点`、`后天晚上八点`、
- * `2026-11-04 22:00`、`11-04 22:00`。
+ * 支持：`22:00`、`22`、`晚上10点`、`22:00:00`、`2026-11-04 22:00`、`11-04 22:00`。
  * @returns {number|null} 绝对时间戳；认不出来返回 null
  */
 export function parseAtTime(input, { tz = 'Asia/Shanghai', nowMs = Date.now() } = {}) {
@@ -101,6 +101,7 @@ export function parseAtTime(input, { tz = 'Asia/Shanghai', nowMs = Date.now() } 
     })
   // 「十一点半」→「11点30分」：先补上「半」，否则会被当成整点
   const cnHalf = cn.replace(/点半/g, '点30分')
+  // 中文时段 → 24 小时制
   let s = cnHalf.replace(/凌晨|早上|上午|中午|下午|傍晚|晚上|夜里|今晚|明晚|今早|明早/g, ' ').replace(/\s+/g, ' ').trim()
   const pmHint = /下午|傍晚|晚上|夜里|今晚|明晚/.test(cnHalf)
   const amHint = /凌晨|早上|上午|今早|明早/.test(cnHalf)
@@ -179,6 +180,8 @@ export function createProactive({
 }) {
   let timer = null
   let stopped = true
+  /** 上一次「跳过到期提醒」的原因，避免同一原因反复刷日志 */
+  let lastSkipNote = ''
   const log = logger || { info() {}, warn() {} }
 
   const cfg = () => config.proactive || {}
@@ -215,11 +218,11 @@ export function createProactive({
   /**
    * 随机间隔（毫秒）：落在 [minGapMinutes, maxGapMinutes] 内。
    *
-   * ⚠️ 单位当年就抛过：原来写成 `Math.max(lo, Number(maxGapMinutes)) * 60000`，
+   * ⚠️ 单位当年就抛过（2026-09-27）：原来写成 `Math.max(lo, Number(maxGapMinutes)) * 60000`，
    * 而 `lo` 已经是**毫秒**、`maxGapMinutes` 是**分钟** —— 两者相较永远选 `lo`，
-   * 结果上限被算成 `lo × 60000`（当时的参数下是 20 分钟 → 7.2e10 毫秒 ≈ 两年），
+   * 结果上限被算成 `lo × 60000`（线上参数下是 20 分钟 → 7.2e10 毫秒 ≈ 两年），
    * 「首次检查」几乎永远排不到，看上去就像功能没生效。
-   * 先全部用分钟计算，最后只换算一次。
+   * 教训：**同一个算式里不要混单位**；先全部用分钟算，最后只乘一次。
    */
   function reminderKey(userId) {
     return 'proactive:reminder:' + userId
@@ -257,16 +260,47 @@ export function createProactive({
     return Math.round((loMin + r * (hiMin - loMin)) * 60000)
   }
 
+  /**
+   * 距「这个用户最早能被开口」还有多少毫秒；0 表示现在就可以或算不出精确时刻。
+   *
+   * 为什么要单独算：`nextDelayMs` 里「到期 → 1 秒后再看」是对的（提醒要准点），
+   * 但**到期 ≠ 能发**。若被「刚聊过」「静默时段」挡着，提醒不会被消费，
+   * 于是每 1 秒又 tick 一次 —— 线上表现就是日志每秒刷一行
+   * 「跳过到期提醒：刚刚才聊过（1 分钟前）」，一直刷到静默期结束。
+   */
+  function msUntilAllowed(uid, ms) {
+    if (!blockReason(uid, ms)) return 0
+    // 静默时段：找到第一个不在静默时段的分钟点
+    if (inQuietHours(ms)) {
+      let t = ms + 60000
+      for (let i = 0; i < 1440 && inQuietHours(t); i++) t += 60000
+      return Math.max(60000, t - ms)
+    }
+    // 刚聊过：等到最小静默间隔结束
+    const last = Number(lastActivityAt ? lastActivityAt(uid) : 0) || 0
+    const silenceMs = Math.max(0, Number(cfg().minSilenceMinutes ?? 30)) * 60000
+    if (last && ms - last < silenceMs) return Math.max(60000, last + silenceMs - ms)
+    // 未开启 / 每日上限 / 被用户锁定：算不出更早的时刻，按正常节奏检查即可
+    return 0
+  }
+
   function nextDelayMs(users = null) {
     const checkMin = Math.max(1, Math.min(30, Number(cfg().checkEveryMinutes ?? 5)))
     let delay = checkMin * 60000
+    // 「过 N 分钟再找我」要真的按时到：若有人预约了且比随机间隔更早，就按那个时间叫醒自己
     const ms = now()
     for (const uid of users || (listUsers ? listUsers() : []) || []) {
       const reminder = readReminder(uid)
       if (!reminder) continue
       const wait = reminder.at - ms
-      if (wait <= 0) return 1000
-      if (wait < delay) delay = wait
+      if (wait > 0) {
+        if (wait < delay) delay = wait
+        continue
+      }
+      // 已到期：能发就立刻发，被挡住就退避到最早可执行时刻（至少 1 分钟，避免忙循环）
+      const blockedFor = msUntilAllowed(uid, ms)
+      if (blockedFor <= 0) return 1000
+      if (blockedFor < delay) delay = blockedFor
     }
     return delay
   }
@@ -285,7 +319,7 @@ export function createProactive({
     const reminder = readReminder(userId)
     const plan = planFor(userId)
     if (!reminder && !plan) return '她还没有决定什么时候找你'
-    // ⚠️ 这里不能因为「她选了随机」就直接放行：静默时段、夜间和最小间隔是框架兜底，
+    // ⚠️ 这里**不能**因为「她选了随机」就直接放行：静默时段、夜间和最小间隔是框架兜底，
     //    模型的选择只决定「什么时候想说话」，不能决定「能不能打扰」。
     if (reminder && ms < reminder.at) {
       return '约好了再等 ' + Math.max(1, Math.round((reminder.at - ms) / 60000)) + ' 分钟'
@@ -303,7 +337,7 @@ export function createProactive({
    * 她（模型）能改的那几项设置，**全部在这里夹取**——安全边界写在代码里，
    * 不靠提示词（提示词只是「告诉她范围」，越界必须被代码挡回去）。
    *
-   * 为什么这样定范围：
+   * 为什么这样定范围（2026-09-27 用户要求「赋予她修改调度器的能力，安全范围内即可」）：
    *   · 间隔 ≥10 分钟：再密就是骚扰了；上限 720（12 小时）让她能说「今天晚点再找你」
    *   · 每天 ≤6 次：防止她一口气把额度刷完
    *   · 静默时段**必须覆盖凌晨 1~6 点**：可以放宽到 20 点~10 点，但不许把半夜变成可打扰时段
@@ -404,7 +438,9 @@ export function createProactive({
         at = earliest
         clamped.push('距上次说话太近，已顺延到静默期结束后')
       }
-      // 落在不打扰时段 → 顺延到静默结束（不能默默丢掉，也不能被 12/24 小时上限截断）
+      // 落在不打扰时段 → 顺延到静默结束（而不是默默丢掉这条提醒）。
+      // ⚠️ 这里**不能**再被上面那个 12 小时上限截断：否则会停在「仍在静默时段」的时刻，
+      //    提醒虽然不是丢了，但要等到天亮才发，和她自己说的「明早七点」对不上。
       if (inQuietHours(at)) {
         let t = at
         for (let i = 0; i < 96 && inQuietHours(t); i++) t += 15 * 60000
@@ -428,8 +464,10 @@ export function createProactive({
         if (cl !== v) clamped.push('提醒时间夹到 ' + cl + ' 分钟')
         const last = Number(lastActivityAt ? lastActivityAt(userId) : 0) || 0
         const silenceMs = Number(c.minSilenceMinutes ?? 30) * 60000
-        const at = Math.max(now() + cl * 60000, Math.max(now(), last + silenceMs))
-        if (at !== now() + cl * 60000) clamped.push('距上次说话太近，已顺延到静默期结束后')
+        const earliest = Math.max(now(), last + silenceMs)
+        const requested = now() + cl * 60000
+        const at = Math.max(requested, earliest)
+        if (at !== requested) clamped.push('距上次说话太近，已顺延到静默期结束后')
         try {
           store.set(reminderKey(userId), { at, text })
           store.remove('proactive:at:' + userId)
@@ -472,6 +510,25 @@ export function createProactive({
   }
 
 
+  async function fireOne(uid, ms, hint = null) {
+    const r = await fire(uid, hint).catch((e) => ({ ok: false, reason: (e && e.message) || String(e) }))
+    if (r && r.ok) {
+      writeState('proactive:fired:' + uid, {
+        day: dayInTz(ms, tz()),
+        n: firedToday(uid, ms) + 1,
+        at: ms
+      })
+      try {
+        store.remove(reminderKey(uid))
+        store.remove('proactive:at:' + uid)
+      } catch (_) {}
+      log.info('[proactive] 她主动开口了：' + short(uid) + '（今天第 ' + (firedToday(uid, ms) + 1) + ' 次）')
+    } else {
+      log.warn('[proactive] 主动开口没成功：' + ((r && r.reason) || '未知'))
+    }
+    return r
+  }
+
   async function tick() {
     timer = null
     if (stopped) return
@@ -483,28 +540,32 @@ export function createProactive({
       } else {
         const due = dueReminders(ms, users)
         const randomUsers = users.filter((uid) => planFor(uid) && !blockReason(uid, ms))
-        const chosen = due[0] ? { uid: due[0].uid, hint: due[0].reminder.text || null } : randomUsers[0] ? { uid: randomUsers[0], hint: null } : null
-        if (!chosen) {
-          log.info('[proactive] 她还没有选择到点提醒或随机开口')
-        } else {
-          const uid = chosen.uid
-          const r = await fire(uid, chosen.hint).catch((e) => ({ ok: false, reason: (e && e.message) || String(e) }))
-          if (r && r.ok) {
-            writeState('proactive:fired:' + uid, {
-              day: dayInTz(ms, tz()),
-              n: firedToday(uid, ms) + 1,
-              at: ms
-            })
-            // 预约是一次性的：用过就清，否则会一直卡着下次的随机间隔
-            try {
-              store.remove(reminderKey(uid))
-              store.remove('proactive:at:' + uid)
-              if (!chosen.hint && planFor(uid)) store.set(reminderKey(uid), { at: ms + randomDelayMs(), text: '' })
-            } catch (_) {}
-            log.info('[proactive] 主动消息了：' + short(uid) + '（今天第 ' + (firedToday(uid, ms) + 1) + ' 次）')
+        if (due.length) {
+          const item = due[0]
+          const why = blockReason(item.uid, ms)
+          if (why) {
+            // 同一个人、同一个原因连续跳过时只记一次：静默时段里 5 分钟醒一次，
+            // 每醒一次写一行「跳过到期提醒」会白刷十小时日志。原因变了（比如静默结束、
+            // 又聊过）才重新记。
+            const note = item.uid + '|' + why
+            if (note !== lastSkipNote) {
+              lastSkipNote = note
+              log.info('[proactive] 跳过到期提醒 ' + short(item.uid) + '：' + why)
+            }
           } else {
-            log.warn('[proactive] 主动开口没成功：' + ((r && r.reason) || '未知'))
+            lastSkipNote = ''
+            log.info('[proactive] 执行她安排的提醒：' + short(item.uid))
+            await fireOne(item.uid, ms, item.reminder.text || null)
           }
+        } else if (randomUsers.length) {
+          const uid = randomUsers[0]
+          log.info('[proactive] 按她选择的随机节奏开口：' + short(uid))
+          await fireOne(uid, ms, null)
+          try {
+            store.set(reminderKey(uid), { at: ms + randomDelayMs(), text: '' })
+          } catch (_) {}
+        } else {
+          log.info('[proactive] 她还没有选择到点提醒或随机开口')
         }
       }
     } catch (e) {
@@ -533,7 +594,7 @@ export function createProactive({
       log.info(
         '[proactive] 调度已启动：每 ' +
           Math.round(d / 60000) +
-          ' 分钟检查她选择的排程；每天最多 ' +
+          ' 分钟检查她安排的提醒；每天最多 ' +
           Number(cfg().maxPerDay ?? 0) +
           ' 次；静默时段 ' +
           Number(cfg().quietFromHour ?? 23) +
@@ -563,6 +624,7 @@ export function createProactive({
           at: ms
         })
         try {
+          store.remove(reminderKey(userId))
           store.remove('proactive:at:' + userId)
         } catch (_) {}
       }
@@ -588,18 +650,21 @@ export function createProactive({
         nextDelayMinutes: Math.round(nextDelayMs() / 60000),
         users: users.map((u) => {
           const last = Number(lastActivityAt ? lastActivityAt(u) : 0) || 0
+          const reminder = readReminder(u)
           return {
             userId: u,
             firedToday: firedToday(u, ms),
             silentMinutes: last ? Math.round((ms - last) / 60000) : null,
+            reminderAt: reminder ? reminder.at : 0,
+            reminderText: reminder ? reminder.text : '',
             blockReason: blockReason(u, ms)
           }
         })
       }
     },
     // 自检用（纯函数，不碰定时器）
-    _blockReason: blockReason,
     _tick: tick,
+    _blockReason: blockReason,
     _nextDelayMs: nextDelayMs,
     _randomDelayMs: randomDelayMs,
     _applySettings: applySettings,

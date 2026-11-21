@@ -3,7 +3,7 @@
  * 存于集合 vectors：{ id, vector:number[], createdAt, characterId, ownerId, sessionId }
  *
  * 多租户（P7）：search 支持 ownerId 过滤（自己的 + 共享的）。
- * 会话隔离：search 支持 sessionId 过滤——**只排除“明确属于别的会话”的条目**，
+ * 会话隔离（2026-09-14）：search 支持 sessionId 过滤——**只排除“明确属于别的会话”的条目**，
  * sessionId 为空/缺省的一律当作全局条目，任何会话都看得到（故意如此：
  * 导入旧数据时 sessionId 会指向一个不存在的会话，若把它当成“别的会话”藏起来，
  * 用户会看到记忆凭空消失）。

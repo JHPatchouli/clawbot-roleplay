@@ -1,7 +1,8 @@
 /**
  * 组装应用：配置 + 存储 + Provider + 命令路由 + ClawBot 通道。
- * 供 index.js 与 cli/simulate.js 共用。
+ * 供 index.js（真实运行）与 cli/simulate.js（离线自检）共用。
  */
+import fs from 'node:fs'
 import path from 'node:path'
 import { JsonStore } from './storage/jsonStore.js'
 import { ProviderStore } from './providers/store.js'
@@ -33,7 +34,9 @@ import { registerToolCommands } from './commands/tools.js'
 import { createPerception } from './perception/index.js'
 import { registerPerceptionCommands } from './commands/perception.js'
 import { createAsr } from './asr/index.js'
+import { createTts } from './tts/index.js'
 import { registerAsrCommands } from './commands/asr.js'
+import { registerTtsCommands } from './commands/tts.js'
 import { createDelegator } from './agent/delegate.js'
 import { createProactive } from './agent/proactive.js'
 import { createFollowup } from './agent/followup.js'
@@ -41,7 +44,27 @@ import { registerAgentCommands } from './commands/agent.js'
 import { registerProactiveCommands } from './commands/proactive.js'
 import { Channel } from './channel/channel.js'
 
+/**
+ * 把数据目录里的敏感文件收成 0600（仅属主可读）。
+ *
+ * 为什么每次启动都做：这些文件里有各家 API Key、微信凭据、全部对话与记忆。
+ * 目录本身是 0700，但文件历史上被创建成 0644（谁在容器里都能读）——
+ * 委托子进程虽然已降权到 nobody，正确的边界仍应该是「文件本身也不可读」，
+ * 而不是只靠父目录。写盘方不统一（config/store/provider 各自原子写），
+ * 所以在入口统一收敛一次，比逐个改写入点可靠。
+ */
+function tightenDataFiles(dataDir) {
+  for (const name of ['config.json', 'providers.json', 'store.json', 'credentials.json', 'tools.json', 'deploy.env']) {
+    try {
+      fs.chmodSync(path.join(dataDir, name), 0o600)
+    } catch (_) {
+      /* 文件不存在或平台不支持（Windows）都跳过 */
+    }
+  }
+}
+
 export function createApp({ dataDir, configStore, store, logger, credentials }) {
+  tightenDataFiles(dataDir)
   const config = configStore.get()
   const log = logger || createLogger(config.logLevel)
   const jsonStore = store || new JsonStore(path.join(dataDir, 'store.json'))
@@ -69,6 +92,13 @@ export function createApp({ dataDir, configStore, store, logger, credentials }) 
   // 语音识别：把对方发来的语音转成文字（入站输入的转换，见 src/asr/index.js）
   // 传 configStore 而不是 config：`/asr` 改完要**立即生效**
   const asr = createAsr({ configStore, config, providerStore, logger: log })
+  // 语音合成：把回复变成一条语音发出去（出站内容的形态，见 src/tts/index.js）
+  // 和 asr 一样读 configStore：`/tts` 改完立即生效
+  const tts = createTts({ configStore, config, providerStore, logger: log })
+  if (tts.status().enabled) {
+    const st = tts.status()
+    log.info('[tts] 语音合成：' + st.provider + '｜音色 ' + st.voiceId + '｜' + (st.usable ? '可用' : '不可用 — ' + st.usableReason))
+  }
   // 启动就探一次 SILK 解码器（并写进日志）。理由与 sshd -T 那套一样：
   // 「以为装了其实没装 / 装错位置」这类问题只有到真收到语音时才暴露，而那时对方已经在等了。
   if (asr.status().enabled) {
@@ -100,6 +130,7 @@ export function createApp({ dataDir, configStore, store, logger, credentials }) 
     delegator,
     perception,
     asr,
+    tts,
     usage,
     dataDir
   }
@@ -117,6 +148,7 @@ export function createApp({ dataDir, configStore, store, logger, credentials }) 
   registerToolCommands(router)
   registerPerceptionCommands(router)
   registerAsrCommands(router)
+  registerTtsCommands(router)
   registerAgentCommands(router)
   registerProactiveCommands(router)
 
@@ -147,7 +179,7 @@ export function createApp({ dataDir, configStore, store, logger, credentials }) 
   }
 
   // 后台委托的「后续」：干完了由回调把结果交回给角色，让她自己用一两句话转达给对方
-  // 
+  // （2026-09-16：委托改成挂后台跑，她先正常回一句，不再把整轮钉住几分钟）
   // 没有通道（纯 CLI / simulate）时就没人可转达，不接线即可。
   if (channel) {
     try {
@@ -157,7 +189,7 @@ export function createApp({ dataDir, configStore, store, logger, credentials }) 
     }
   }
 
-  // 主动消息：随机时间由角色先发送消息。
+  // 「她主动开口」：随机时间由她先说话（2026-09-27 用户要求）。
   // 默认**关**（config.proactive.enabled），`/proactive on|off` 可在线开关——这是回滚闸门：
   // 关掉即 stop()（定时器清掉），不需要改代码 / 重新部署。
   if (channel) {
@@ -184,10 +216,10 @@ export function createApp({ dataDir, configStore, store, logger, credentials }) 
           return 0
         }
       },
-      fire: (userId) => router.initiateTurn(userId, { channel, trigger: 'scheduler' })
+      fire: (userId, hint = null) => router.initiateTurn(userId, { channel, trigger: hint ? 'reminder' : 'scheduler', hint })
     })
     proactive.start()
   }
 
-  return { config, configStore, store: jsonStore, logger: log, providers, providerStore, sessions, history, chatSessions, vectorStore, embedder, memory, summary, toolStore, tools, agent, delegator, perception, asr, usage, router, channel, proactive }
+  return { config, configStore, store: jsonStore, logger: log, providers, providerStore, sessions, history, chatSessions, vectorStore, embedder, memory, summary, toolStore, tools, agent, delegator, perception, asr, tts, usage, router, channel, proactive }
 }

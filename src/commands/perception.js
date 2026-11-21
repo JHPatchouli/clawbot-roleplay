@@ -110,7 +110,7 @@ export function registerPerceptionCommands(router) {
 
         if (!rest.length) {
           return reply('天气地点：\n' + show() + '\n' +
-            '加一处：/perc city <备注> <纬度>,<经度>　　例 /perc city 家 31.23,121.47\n' +
+            '加一处：/perc city <备注> <纬度>,<经度>　　例 /perc city 家 23.02,113.75\n' +
             '删一处：/perc city del <序号>　　改备注：/perc city rename <序号> <新备注>\n' +
             '清空：/perc city clear\n' +
             '⚠️ 中文地名解析很不可靠，**不自动采用**。建议手机地图长按地点，直接贴坐标。')
@@ -140,7 +140,7 @@ export function registerPerceptionCommands(router) {
           return reply('已改备注。\n' + show())
         }
 
-        // 「备注 坐标」或光一个坐标（兼容旧的 /perc city 31.23,121.47）
+        // 「备注 坐标」或光一个坐标（兼容旧的 /perc city 23.02,113.75）
         const ll = parseLatLon(rest[rest.length - 1])
         if (ll) {
           const label = cleanPlaceLabel(rest.slice(0, -1).join(' '))
@@ -167,13 +167,13 @@ export function registerPerceptionCommands(router) {
           list = await geocodePlace(q, w.provider)
         } catch (e) {
           return reply('地名解析失败：' + (e && e.message ? e.message : e) +
-            '\n可以直接给坐标：/perc city 家 31.23,121.47')
+            '\n可以直接给坐标：/perc city 家 23.02,113.75')
         }
-        if (!list.length) return reply('没找到「' + q + '」。可以直接给坐标：/perc city 家 31.23,121.47')
+        if (!list.length) return reply('没找到「' + q + '」。可以直接给坐标：/perc city 家 23.02,113.75')
         const lines = [
           '「' + q + '」找到 ' + list.length + ' 个候选。',
-          '⚠️ **不自动采用**：这个源的中文地名解析**很不可靠** ——',
-          '　 中文地名经常解析到错地方，正确坐标可能一条都没有。',
+          '⚠️ **不自动采用**：实测这个源的中文地名解析**很不可靠** ——',
+          '　 搜「东莞」返回的三条全是错地方（广东湛江 / 浙江金华 / 安徽芜湖），正确坐标一条都没有。',
           '　 所以**建议直接用坐标**（手机地图上长按地点就能看到）。',
           '候选仅供参考：',
           ''

@@ -1,5 +1,5 @@
 /**
- * 主动消息命令：状态 / 开关 / 调参 / 立刻试一次。
+ * 「她主动开口」命令：状态 / 开关 / 调参 / 立刻试一次（2026-09-27）。
  *
  * 为什么要有 `now`：这功能是「等随机时间」的，没有它用户只能干等半小时才知道好不好用。
  * `now` 走的**是同一条发起链路**（`proactive.fireNow` → `router.initiateTurn`），
@@ -77,6 +77,10 @@ export function registerProactiveCommands(router) {
       lines.push('· 每天上限：' + (s.maxPerDay || '不限') + ' 次')
       lines.push('· 静默时段：' + s.quietFromHour + ' 点 ~ ' + s.quietToHour + ' 点' + (s.quietNow ? '（**现在是静默时段**）' : ''))
       for (const u of s.users.slice(0, 5)) {
+        if (u.reminderAt) {
+          const wait = Math.max(0, Math.round((u.reminderAt - Date.now()) / 60000))
+          lines.push('· 到期提醒：' + (wait ? '约 ' + wait + ' 分钟后' : '已到期，下次检查立即执行') + (u.reminderText ? '｜' + u.reminderText : ''))
+        }
         lines.push(
           '· 对象 ' + String(u.userId).slice(0, 10) + '…｜今天已发 ' + u.firedToday + ' 次｜静默 ' +
             (u.silentMinutes == null ? '无记录' : u.silentMinutes + ' 分钟') +

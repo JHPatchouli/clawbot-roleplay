@@ -212,7 +212,7 @@ export function createArchiveTools({ dataDir, config, logger, delegator = null }
       }
       // 属主跟随工作目录：主进程是 root，写出来的文件默认归 root，
       // 而工作目录（以及被委托的那个 agent）是 nobody 的——不 chown 的话
-      // 「她自己写的」与「委托做出来的」两批文件属主不一致，nobody 覆写会失败。
+      // 「她自己写的」与「委托做出来的」两批文件属主不一致，nobody 覆写会失败（实测发现的）。
       // zip 那侧早就这么做了，这里保持一致。
       try {
         const owner = fs.statSync(path.dirname(base))

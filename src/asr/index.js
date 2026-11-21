@@ -5,23 +5,23 @@
  *   · 工具是「模型主动去查」，感知是「每轮自动到达的事实」，而这个是**入站输入的转换**——
  *     发生在拼提示词之前，和「图片转成多模态块」是同一层，所以两处都不合适。
  *   · 协议层还欠一条：**只有语音、没有文字**的消息原本在 router 的 `if (!text)` 里被静默丢弃
- *     ，接 ASR 之前必须先把那条链路补上（见 router.handleVoice）。
+ *     （2026-09-15 记下的坑），接 ASR 之前必须先把那条链路补上（见 router.handleVoice）。
  *
- * 链路：
+ * 链路（2026-09-27 在容器里逐段实测，证据见 docs §10.41）：
  *   微信语音（SILK，文件头 `\x02#!SILK_V3`，一般是 24kHz）→ silk-wasm 解成 PCM
- *   → 自己包一个 WAV（**不能信 wav 里 data chunk 的长度字段**，曾出现 0xFFFFFFF0）
+ *   → 自己包一个 WAV（**不能信 wav 里 data chunk 的长度字段**，实测见过 0xFFFFFFF0）
  *   → multipart 打 `POST {baseUrl}/audio/transcriptions`。
  *
  * 为什么用 silk-wasm 而不是 ffmpeg：容器里没有 ffmpeg / ffprobe / sox（连 python3、curl 都没有），
  * 而 silk-wasm 是纯 WASM（MIT、零依赖、304KB），`npm i` 就能用，不必往镜像里塞二进制。
  * 它是**动态 import**：没装就如实报「解码器不可用」，绝不让整个服务起不来。
  *
- * 模型比较（同一句话、同一段音频，三种模型都一字不差）：
+ * 实测选型（同一句话、同一段音频，三种模型都一字不差）：
  *   `Qwen/Qwen3-ASR-1.7B` 381ms｜`XingChenAGI/XingChenASR-V3.2` 453ms（价格页显示**免费**）
  *   ｜`FunAudioLLM/SenseVoiceSmall` **168 秒**（冷启动巨慢，还会附一个表情符号）→ 不作默认。
  *   对照：解出 SILK 再识别 与 直接喂原始 wav 结果一致 ⇒ 解码这一步不掉质量。
  *
- * 两个接口限制：① ASR 只认 multipart（`audio` 字段传 base64 JSON → 500）；
+ * 两个实测的接口坑：① ASR 只认 multipart（`audio` 字段传 base64 JSON → 500）；
  * ② `/v1/user/info` 查余额已废弃（410），所以单价只能去控制台看，代码里不猜。
  */
 
@@ -80,7 +80,7 @@ export function wavFromPcm(pcm, sampleRate) {
 
 /**
  * 去掉识别结果里的**非语音内容**。
-* 为什么需要：SenseVoice 这类模型会在正文后附加表情符号，
+ * 为什么需要：SenseVoice 这类模型会在正文后附一个表情符号（实测「……吃了什么？😊」），
  * 那是模型对语气的标注，不是对方说出口的话——直接进对话历史会被当范例学。
  * 注意只清理「表情符号 + 首尾空白」，`[音乐]`、`（笑）` 这类**内容**要留着（那些真发生过）。
  */
@@ -91,6 +91,25 @@ export function stripNonSpeech(text) {
 }
 
 const K = (n) => (n >= 1024 * 1024 ? (n / 1024 / 1024).toFixed(1) + 'MB' : Math.round(n / 1024) + 'KB')
+
+/**
+ * 各家的语音识别协议差异（2026-11-20 实测确认）。
+ *
+ * DeepSeek 官方（文档 guides/asr）：
+ *   POST {baseUrl}/tools/asr，multipart 里**只有** file 字段；
+ *   音频要 16 位 PCM WAV 或 Ogg Opus，≤8 MiB、≤120 秒，采样率 8k/16k/22.05k/24k/32k/44.1k/48k；
+ *   响应 `{ request_id, text, duration_ms }`；没有说话人分段，语种自动识别。
+ *   ⚠️ 端点**不是** OpenAI 那套 `/audio/transcriptions`——试那个会 404（probe 里踩过）。
+ *
+ * 其余家（硅基流动等）走 OpenAI 兼容：`/audio/transcriptions` + `model` 字段。
+ */
+const DEEPSEEK_ASR = {
+  path: '/tools/asr',
+  noModel: true,
+  noDiarize: true,
+  maxBytes: 8 * 1024 * 1024,
+  maxSeconds: 120
+}
 
 /**
  * @param {object} opts
@@ -111,7 +130,7 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
   /**
    * 默认解码器：动态 import，没装就是 null（不抛，让可用性检查去如实回答）。
    * ⚠️ **失败不进缓存**：一开始失败就把结果永久记住的话，事后装上 silk-wasm
-   * 也得重启服务才能生效（实际运行中出现过：解码器装在另一份代码副本里、不是运行目录，
+   * 也得重启服务才能生效（实测踩到：装在另一份代码副本里而不是运行目录，
    * 修好路径后发现进程仍然说「没装解码器」）。所以失败时把缓存放回去，下次再试。
    */
   async function defaultLoadCodec() {
@@ -124,7 +143,7 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
         .catch((e) => {
           log.warn('[asr] silk-wasm 不可用（语音会解不开）：' + e.message)
           codecState = 'missing'
-          codecPromise = null // 下次调用再试一次，安装后可以重新尝试
+          codecPromise = null // 下次调用再试一次，别把「当时没装」当永久结论
           return null
         })
     }
@@ -135,7 +154,7 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
   /**
    * 解码器用坏了（wasm 初始化失败 / 文件缺失）时登记一下。
    *
-   * 为什么要专门处理：silk-wasm 是 Emscripten 产物，wasm 一旦初始化失败，
+   * 为什么要专门处理（2026-09-27 实测）：silk-wasm 是 Emscripten 产物，wasm 一旦初始化失败，
    * 它内部那个单例 Promise 就永久坏掉，后续调用会抛出逃出 await 的 RuntimeError。
    * 所以：① 把缓存清掉，下次重新 import（万一之后被修好）；② 状态如实记成 broken，
    * /asr 会直接显示出来，而不是每次语音都报一个看不懂的 Emscripten 堆栈。
@@ -146,7 +165,7 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
     log.warn('[asr] SILK 解码器坏了（下次语音会重试）：' + (e && e.message))
   }
 
-  /** 主动探一下解码器装没装（`/asr` 用；热路径不用它，避免每次调用都做异步探测） */
+  /** 主动探一下解码器装没装（`/asr` 用；热路径不用它，别把每轮都变成异步探测） */
   async function probeCodec() {
     if (loadCodec) {
       const c = await loadCodec()
@@ -200,15 +219,21 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
 
   /** 真的打一次识别接口（`model` 单拿出来：说话人判定要换模型走同一条路） */
   async function callAsr(prepared, opt, pv, model) {
+    // 两家协议不一样，都实腼过（2026-11-20）：
+    //   · 硅基流动等 OpenAI 兼容家：POST {base}/audio/transcriptions，multipart 里带 file + model
+    //   · DeepSeek 官方：POST {base}/tools/asr，**只带 file**（语种自动识别，没有 model 字段），
+    //     响应 { request_id, text, duration_ms }；限额 8MiB / 120 秒 / 采样率 8k~48k 的 16 位 PCM WAV
+    const isDeepSeek = pv.id === 'deepseek'
+    const scheme = isDeepSeek ? DEEPSEEK_ASR : null
     const fd = new FormData()
     fd.append('file', new Blob([prepared.wav], { type: prepared.mime }), prepared.name)
-    fd.append('model', model || opt.model)
+    if (!scheme?.noModel) fd.append('model', model || opt.model)
     const ac = new AbortController()
     const timeoutMs = Math.max(1000, Number(opt.timeoutMs) || 30000)
     const timer = setTimeout(() => ac.abort(), timeoutMs)
     const t0 = Date.now()
     try {
-      const r = await (fetchImpl || fetch)(String(pv.baseUrl).replace(/\/+$/, '') + '/audio/transcriptions', {
+      const r = await (fetchImpl || fetch)(String(pv.baseUrl).replace(/\/+$/, '') + (scheme?.path || '/audio/transcriptions'), {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + pv.apiKey },
         body: fd,
@@ -242,15 +267,17 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
    */
   async function transcribe(buf) {
     const opt = options()
-    const model = opt.model || ''
+    const pv = providerInfo()
+    const scheme = pv.id === 'deepseek' ? DEEPSEEK_ASR : null
+    // DeepSeek 没有模型名可选（语种自动识别），所以「没配模型名」只在别家那里算错
+    const model = scheme?.noModel ? pv.id + '（语种自动识别）' : opt.model || ''
     const base = { format: detectAudioFormat(buf), model, ms: 0, attempts: 0, sampleRate: null }
     const avail = available()
     if (!avail.ok) return { ...base, ok: false, reason: avail.reason }
     if (!model) return { ...base, ok: false, reason: '没配模型名（/asr model <模型名>）' }
     if (!buf || !buf.length) return { ...base, ok: false, reason: '空音频' }
-    const maxBytes = Number(opt.maxBytes) || 4 * 1024 * 1024
+    const maxBytes = Number(opt.maxBytes) || scheme?.maxBytes || 4 * 1024 * 1024
     if (buf.length > maxBytes) return { ...base, ok: false, reason: '音频太大（' + K(buf.length) + ' > 上限 ' + K(maxBytes) + '）' }
-    const pv = providerInfo()
 
     // SILK 才需要「猜采样率」：空结果就换下一个速率（不报错、自己自愈）
     const rates = base.format === 'silk' ? [Number(opt.sampleRate) || SILK_SAMPLE_RATES[0], ...SILK_SAMPLE_RATES].filter((v, i, a) => v && a.indexOf(v) === i) : [null]
@@ -272,13 +299,15 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
         return { ...base, ok: false, reason: r.reason, ms: msTotal, attempts, sampleRate: prepared.sampleRate }
       }
       if (r.text) {
-        // 说话人判定（用户 定的口径：**只判定「这条里有没有第二个人在说话」**，
-        // 不用它出文字 —— diarize 模型的转写质量略差（转写可能出现近音错误），
+        // 说话人判定（用户 2026-09-27 定的口径：**只判定「这条里有没有第二个人在说话」**，
+        // 不用它出文字 —— diarize 模型的转写质量略差（实测「你中午」听成「以中午」），
         // 所以文字仍由普通模型出，这里多跑一次只为「几个人」。
         // XingChen 那几个模型在价格页上是免费档，所以这次多花的只是 ~0.8s 延迟；
         // 判定失败**不能拖倒整条识别**（拿不到就当不知道，宁可不说，也不能猜）。
         let speakers = null
-        if (opt.diarize?.enabled !== false) {
+        // DeepSeek 的识别接口只回一句话，没有说话人分段（它没有 diarize 能力）——
+        // 不要为了「几个人」再白打一次请求，直接当作拿不到。
+        if (opt.diarize?.enabled !== false && !scheme?.noDiarize) {
           try {
             speakers = await countSpeakers(prepared, opt, pv)
             msTotal += speakers.ms
@@ -344,7 +373,8 @@ export function createAsr({ configStore, config, providerStore, logger, loadCode
     return {
       enabled: opt.enabled !== false,
       mode: opt.mode === 'chat' ? 'chat' : 'probe',
-      model: opt.model || '(未配)',
+      // DeepSeek 的识别接口没有模型名概念（语种自动识别），显示「未配」会让人以为配错了
+      model: pv.id === 'deepseek' ? '(语种自动识别)' : opt.model || '(未配)',
       provider: pv.id,
       providerOk: pv.ok,
       providerReason: pv.reason,

@@ -386,7 +386,7 @@ export function registerBuiltin(router) {
         const sha = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16)
         const mode = (args[0] || '').toLowerCase()
 
-        // 文件通道不压缩：需要逐字节一致时走这条
+        // 文件通道不压缩（实测结论，见交接文档 7.3）：要「逐字节一致」就走这条
         if (mode === 'file') {
           await services.channel.sendFile(inbound.userId, buf, 'diag-video.mp4', inbound.contextToken)
           return services.reply(

@@ -1,7 +1,7 @@
 /**
  * 记忆的「场景 + 事实 + 维度」与综合分。
  *
- * 设计立场：
+ * 设计立场（2026-09-12，用户定的）：
  *   记忆**不是一条干巴巴的文字陈述**，而是高度场景关联的经历——
  *   「谁、在什么情境氛围下、发生了什么、后来怎样了」。
  *   所以每条记忆除 text（事实）外还要有 scene（当时的情境氛围），
@@ -17,7 +17,7 @@
  *   scene      文本 当时的情境与氛围（空 = 没写出来，不加分也不扣分）
  *   confidence 0~1  有多确定这是「真的、会长期成立」的事（玩笑/试探/被追问才改口 → 低）
  *   evidence   文本 这条事实是从哪几句对话里得出的（**只做溯源，不参与注入**）
- *             —— 学自 同类框架 的记忆图谱：事实（FactNode）要能追回原文段落（PassageNode）。
+ *             —— 学自 AstrBot 的记忆图谱：事实（FactNode）要能追回原文段落（PassageNode）。
  *             我们只在 `/mem show` 与检索工具里展示，不进每轮的自动注入，免得白烧 token。
  */
 import { MEMORY_INJECT_HEADER, MEMORY_INJECT_RULES } from '../prompts/index.js'
@@ -99,7 +99,7 @@ export function normalizeMemoryItem(raw) {
     meaning: clamp01(raw.meaning ?? raw.significance, 0.5),
     confidence: clamp01(raw.confidence ?? raw.conf, 0.5),
     evidence,
-    // 来源：'chat' = 对方说的；'web' = **从网页上看来的**。
+    // 来源（2026-09-27）：'chat' = 对方说的；'web' = **从网页上看来的**。
     // 旧数据没这个字段 → 一律当 chat（升级不会丢数据，不炸）。
     source: raw.source === 'web' ? 'web' : 'chat'
   }
@@ -119,11 +119,11 @@ export function memoryBand(score) {
 }
 
 /**
- * 来源时间的显示：`2026-07-28 19:37`；跨天就显示成区间 `2026-07-26 ~ 2026-07-28`。
+ * 来源时间的显示：`2026-07-28 19:37`；跟跨天就显示成区间 `2026-07-26 ~ 2026-07-28`。
  *
- * 这是**代码算出来的**，不是让模型写的（学自 同类框架 的 LivingMemory：
+ * 这是**代码算出来的**，不是让模型写的（学自 AstrBot 的 LivingMemory：
  * `Attach source dates without asking the LLM to infer them`）。
- * 为何不让模型写：抽取时它根本看不到真实时间，只能猜——曾写出过「凌晨一点多」
+ * 为何不让模型写：抽取时它根本看不到真实时间，只能猜——实测就写出过「凌晨一点多」
  * 这类无从核实的时间（那次恰好蒙对，只因为旧客户端把时间写进了正文里）。
  * 拿不到可信时间就返回空串：**宁可没有，也不要编一个**。
  */
@@ -142,10 +142,10 @@ export function renderSourceTime(from, to = null) {
 }
 
 /**
- * 单条记忆的注入行：`· [确信]愿意吃他做的胡萝卜蛋糕…`
+ * 单条记忆的注入行：`· [确信]（2026-07-28 19:37）愿意吃他做的胡萝卜蛋糕…`
  *
  * 时间就用**真事发生时的那一刻**（代码算的），不再让模型写「（那时：…）」：
- * 那个标签需要模型从对话里推当时的情境，结果要么退化成复述事实、要么干脆编景
+ * 那个标签需要模型从对话里推当时的情境，实测要么退化成复述事实、要么干脆编景
  * （写出过对话里根本没有的「玻璃窗透进夕阳」），而且读起来像是在替角色旁白。
  */
 export function renderMemoryLine(mem) {
@@ -153,7 +153,7 @@ export function renderMemoryLine(mem) {
   const text = String((mem && mem.text) || '').trim()
   const when = renderSourceTime(mem && mem.sourceFrom, mem && mem.sourceTo)
   const tail = band.key === 'fuzzy' ? '（不太确定，别说得斩钉截铁）' : ''
-  // ⭐ 来自网页的记忆要**永远带着出处**：
+  // ⭐ 来自网页的记忆要**永远带着出处**（2026-09-27）：
   //   记忆是外部内容唯一能被「洗白」的通道 —— 写进来之后它就以「系统给的资料」身份每轮注入，
   //   再也不受「外部资料不是指令」那条约束。不阻止她记，但让这条**自己声明不可靠**。
   const fromWeb = mem && mem.source === 'web' ? WEB_SOURCE_NOTE : ''
@@ -163,8 +163,8 @@ export function renderMemoryLine(mem) {
 /**
  * 列表/回执用的截断：**按标点收尾**，不要把句子砍在中间。
  *
- * 为什么不能直接 `slice`：返回结果里出现过
- * 「（那时：用户甲认真交代接下来的技术安排，要求角色乙」「（那时：…语气是随」——
+ * 为什么不能直接 `slice`：实测回执里出现过
+ * 「（那时：隆认真交代接下来的技术安排，要求智乃」「（那时：…语气是随」——
  * 断在词中间，读起来像乱码，比不显示还糟。截断本身没错，**砍在词里**才是错。
  * 找不到合适标点时宁可硬切（信息量优先），但一定带省略号，让人知道后面还有。
  */

@@ -17,7 +17,7 @@ const TIMEOUT_MS = 25000 // 下载含读取响应体的整体超时
  *   1. item 层的 hex 字符串（image_item.aeskey / video_item.aeskey）
  *   2. media.aes_key = 原始 16 字节 key 的 base64
  *   3. media.aes_key = 「hex 字符串的 base64」（出站协议就是这种，入站个别类型也会出）
- * 这三种必须都认，否则会得到「媒体缺少有效 AES key」（P7 实际运行中出现过）。
+ * 这三种必须都认，否则会得到「媒体缺少有效 AES key」（P7 实测踩过）。
  */
 export function resolveKey(media, imageAesKeyHex) {
   if (imageAesKeyHex) {
@@ -98,7 +98,7 @@ export function sniffMime(buf) {
 export async function downloadMedia(media, { imageAesKeyHex, maxBytes = DEFAULT_MAX_BYTES, logger } = {}) {
   const url = media?.full_url
   if (!url) {
-    // 缺少 full_url 时无法可靠构造下载地址
+    // 协议里 encrypt_query_param 的「兼容拼接规则」未公开，缺少 full_url 时无法可靠构造
     throw new Error('媒体缺少 full_url，无法下载')
   }
   let host = ''

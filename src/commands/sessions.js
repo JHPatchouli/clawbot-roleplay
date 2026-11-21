@@ -55,7 +55,7 @@ export function registerSessionCommands(router) {
           )
         }
         // 删会话必须「删干净」：以前只删记录，它的历史/记忆/向量全留在库里，
-        // 而那些记忆按会话隔离后又**在哪儿都看不到**，只能靠外部脚本清
+        // 而那些记忆按会话隔离后又**在哪儿都看不到**，只能靠外部脚本清（2026-09-14 踩到）
         chatSessions.remove(uid, s.id)
         history.clear(uid, s.id)
         const r = services.memory ? services.memory.removeSession(s.id, { userId: uid }) : { memories: 0, vectors: 0 }

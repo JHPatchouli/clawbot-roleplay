@@ -86,7 +86,7 @@ export function registerRoleplayCommands(router) {
         const c = pick(list, args[1])
         if (!c) return reply('用法：/char export <序号>')
         const payload = {
-          app: 'demo',
+          app: 'chinoai',
           kind: 'character-card',
           spec: 'chara_card_v2',
           spec_version: '2.0',
@@ -102,7 +102,7 @@ export function registerRoleplayCommands(router) {
             creator_notes: c.creatorNotes
           }
         }
-        return sendJsonExport(services, inbound, 'app-char-' + stamp() + '.json', payload)
+        return sendJsonExport(services, inbound, 'chinoai-char-' + stamp() + '.json', payload)
       }
       if (sub === 'del') {
         const c = pick(list, args[1])
@@ -211,13 +211,13 @@ export function registerRoleplayCommands(router) {
       }
       if (sub === 'export') {
         const payload = {
-          app: 'demo',
+          app: 'chinoai',
           kind: 'roleplay-snapshot',
           version: 1,
           exportedAt: Date.now(),
           data: { characters: [], lorebook: list, memories: [] }
         }
-        return sendJsonExport(services, inbound, 'app-lore-' + stamp() + '.json', payload)
+        return sendJsonExport(services, inbound, 'chinoai-lore-' + stamp() + '.json', payload)
       }
       if (sub === 'del') {
         const e = pick(list, args[1])

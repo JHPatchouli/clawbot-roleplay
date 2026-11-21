@@ -12,13 +12,29 @@ function normalize(baseUrl) {
 /**
  * Responses 协议诊断。
  *
- * 这类问题是间歇性的（同一段代码多次里错一次），而常规日志只看得到最终那句
- * 「模型调用失败」，看不到实际发出去的形状，所以单独落一个文件便于对照。
+ * 为什么要单独写文件：这类问题是间歇性的（同一段代码十次里错一次），
+ * 而 server.log 只看得到最终那句「模型调用失败」，看不到我们实际发出去的形状。
+ * console.warn 只进 docker logs，不会进 server.log，所以直接落一个独立文件。
  */
+const PROTOCOL_LOG_MAX = Math.max(64 * 1024, Number(process.env.RESPONSES_DEBUG_MAX_BYTES) || 4 * 1024 * 1024)
+let protocolBytes = 0
+
 function protocolLog(line) {
   try {
-    const file = process.env.RESPONSES_DEBUG_LOG || 'responses-debug.log'
-    fs.appendFileSync(file, new Date().toISOString() + ' ' + line + '\n')
+    const file = process.env.RESPONSES_DEBUG_LOG || '/app/data/responses-debug.log'
+    const text = new Date().toISOString() + ' ' + line + '\n'
+    // ⚠️ 这个文件**必须有上限**：它是排查用的，正常运行时几乎不写，
+    //    但一旦协议出现间歇性错误就会持续追加（实测一天能写几百 MB）。
+    if (protocolBytes > PROTOCOL_LOG_MAX) return
+    fs.appendFileSync(file, text)
+    protocolBytes += Buffer.byteLength(text)
+    if (protocolBytes > PROTOCOL_LOG_MAX) {
+      // 超限后换一份新的，旧的留 .1 供对照
+      try {
+        fs.renameSync(file, file + '.1')
+      } catch (_) {}
+      protocolBytes = 0
+    }
   } catch (_) {}
 }
 
@@ -101,13 +117,16 @@ export function responseInputSummary(input) {
 }
 
 /**
- * 把 Responses 输入修成服务商一定接受的形状。
+ * 把 Responses 输入修成**服务商一定接受**的形状。
  *
- * 线上反复出现 `No tool output found for tool call call_00_xxx`：服务商按 item 逐条配对，
- * 只要有一个 function_call 没有紧随的 output，整个请求就 400。历史回放时同一个调用可能
- * 重复出现，或某条结果在裁剪中丢失，所以发请求前强制三条不变量：
- *   ① 每个 call_id 只保留一次 function_call；
- *   ② 每个 function_call 后面紧跟且只跟一条 output（缺失的补占位）；
+ * 为什么必须在发请求前修，而不是发完再看报错：线上反复出现
+ * `No tool output found for tool call call_00_xxx`（2026-10-19、10-20、10-21、10-30、11-01、11-04）。
+ * 原因是历史回放时同一个 call_id 可能重复出现，或某条工具结果在裁剪中丢失；
+ * 服务商按 item 逐条配对，只要有一个 function_call 没有紧随的 output 就整单 400。
+ *
+ * 这里强制三条不变量：
+ *   ① 每个 call_id 只保留一次 function_call（重复的丢弃，后面的不重复声明）；
+ *   ② 每个 function_call 后面**一定**紧跟且只跟一条 output（缺失的补占位）；
  *   ③ 孤立的 output 直接丢弃。
  */
 export function sanitizeResponseInput(input) {
@@ -162,8 +181,13 @@ export function sanitizeResponseInput(input) {
     })
   }
   droppedOutputs += outputs.size
-  return { input: repaired, stats: { droppedCalls, droppedNoId, droppedOutputs, filled } }
+  return {
+    input: repaired,
+    stats: { droppedCalls, droppedNoId, droppedOutputs, filled }
+  }
 }
+
+export { buildResponseInput as toResponseInput }
 
 function toResponseContent(content, role) {
   if (!Array.isArray(content)) return content
@@ -181,19 +205,20 @@ function toResponseContent(content, role) {
   })
 }
 
-export function toResponseInput(messages) {
+function buildResponseInput(messages) {
   const input = []
   for (const message of messages || []) {
     if (message?.role === 'tool') {
       input.push({ type: 'function_call_output', call_id: message.call_id || message.tool_call_id, output: String(message.content || '') })
       continue
     }
-    // 思考模式下服务商要求把上一轮的 thought 也带回去，否则工具调用会被当成
-    // 「没有对应输出」（线上表现为 No tool output found for tool call xxx）。
+    // ⚠️ 思考模式下服务商要求把上一轮的 thought 也带回去，否则工具调用会被当成
+    //    「没有对应输出」（线上表现为 No tool output found for tool call xxx，
+    //    2026-10-19 起反复出现）。所以上一条响应的原始 output 项优先原样回放。
     //
-    // 但**不能只回放原始项**：原始项里若只有思考、没有调用（或调用项被过滤掉），
-    // 就会出现「声明了调用、input 里却没有」的情况，服务商同样会拒。
-    // 所以原始项回放之后，再用 tool_calls 把缺的调用补齐（同编号只补一次）。
+    // ⚠️ 但**不能只回放原始项**：原始项里若只有思考、没有调用（或调用项被过滤掉），
+    //    就会出现「assistant 声明了调用、input 里却没有」的情况，服务商同样会拒。
+    //    所以原始项回放之后，再用 tool_calls 把缺的调用补齐（同名只补一次）。
     const declared = new Set()
     if (Array.isArray(message?.responseItems) && message.responseItems.length) {
       for (const item of message.responseItems) {
@@ -233,19 +258,7 @@ export function toResponseInput(messages) {
 }
 
 export function fromResponse(data, model) {
-  const choice = data?.choices?.[0]
-  if (choice?.message) {
-    const raw = Array.isArray(choice.message.tool_calls) ? choice.message.tool_calls : []
-    return {
-      text: String(choice.message.content || '').trim(),
-      reasoning: String(choice.message.reasoning_content || '').trim(),
-      toolCalls: normalizeToolCalls(raw),
-      rawToolCalls: raw,
-      usage: normalizeUsage(data?.usage),
-      model: data?.model || model,
-      finishReason: choice.finish_reason || null
-    }
-  }
+  if (data?.choices) return fromChatCompletion(data, model)
   const output = Array.isArray(data?.output) ? data.output : []
   const text = output
     .filter((item) => item?.type === 'message')
@@ -259,8 +272,6 @@ export function fromResponse(data, model) {
     .join('')
   const calls = output.filter((item) => item?.type === 'function_call')
   const raw = calls.map((call) => ({ id: call.call_id || call.id, call_id: call.call_id || call.id, type: 'function', function: { name: call.name, arguments: call.arguments || '{}' } }))
-  // 下一轮要把 thought 原样带回去，所以留下原始 output 项（只要 reasoning 与 function_call）
-  const responseItems = output.filter((item) => item?.type === 'reasoning' || item?.type === 'function_call')
   const rawUsage = data?.usage
   const usage = rawUsage
     ? {
@@ -275,7 +286,9 @@ export function fromResponse(data, model) {
     reasoning: reasoning.trim(),
     toolCalls: normalizeToolCalls(raw),
     rawToolCalls: raw,
-    responseItems,
+    // 原样保留 reasoning / function_call 项：下一轮必须把 thought 一起回传，
+    // 否则思考模式的服务商会认为工具调用没有对应结果。
+    responseItems: output.filter((item) => item && (item.type === 'reasoning' || item.type === 'function_call')),
     usage: normalizeUsage(usage),
     model: data?.model || model,
     finishReason: data?.status === 'incomplete' ? 'length' : data?.status || null
@@ -313,16 +326,16 @@ export async function chatCompletion({
     body.tools = tools
     if (toolChoice) body.tool_choice = toolChoice
   }
-  if (extra && typeof extra === 'object') {
-    const { apiMode, ...requestExtra } = extra
-    Object.assign(body, requestExtra)
-  }
+  if (extra && typeof extra === 'object') Object.assign(body, extra)
   if (extra?.apiMode === 'responses') {
     // 先修配对再发：服务商只要看到一个没有工具结果的 function_call 就整单 400，
-    // 不能指望上游历史一定干净。
-    const sanitized = sanitizeResponseInput(toResponseInput(messages))
-    const repaired = sanitized.stats.droppedCalls + sanitized.stats.droppedNoId + sanitized.stats.droppedOutputs + sanitized.stats.filled
-    if (repaired > 0) protocolLog('[responses] 已修正工具调用配对 ' + JSON.stringify(sanitized.stats))
+    // 不能指望上游历史一定干净（见 sanitizeResponseInput 注释）。
+    const sanitized = sanitizeResponseInput(buildResponseInput(messages))
+    const repaired = sanitized.stats.droppedCalls + sanitized.stats.droppedNoId +
+      sanitized.stats.droppedOutputs + sanitized.stats.filled
+    if (repaired > 0) {
+      protocolLog('[responses] 已修正工具调用配对 ' + JSON.stringify(sanitized.stats))
+    }
     const responseBody = {
       model,
       input: sanitized.input,
@@ -336,6 +349,7 @@ export async function chatCompletion({
     if (model === 'deepseek-v4-pro') responseBody.tools = [...(responseBody.tools || []), { type: 'web_search' }]
     const summary = responseInputSummary(responseBody.input)
     if (summary.missing.length || summary.orphan.length || summary.duplicateCalls || summary.duplicateOutputs || summary.noIdCalls) {
+      // 修完还不对说明 sanitize 本身有 bug：宁可在这里大声报错，也不要发出去换一个看不懂的 400
       throw new Error('Responses 工具调用配对修复失败：' + JSON.stringify(summary))
     }
     const endpoint = `${normalize(baseUrl).replace(/\/v1$/i, '')}/responses`
@@ -344,31 +358,42 @@ export async function chatCompletion({
       data = await request(endpoint, { apiKey, body: responseBody })
     } catch (err) {
       const message = String((err && err.message) || err)
-      // 思考模式协议不兼容时的兜底：服务商要求把上一轮思考原样带回来，
+      // 思考模式协议不兼容时的兜底：服务商要求把上一轮的思考原样带回来，
       // 但只要有一轮拿不到（空思考 / 项类型变了 / 历史被裁剪），整轮就废掉，
-      // 用户看到的是「模型调用失败」。工具其实已经执行过了，没理由让回复消失。
-      // 所以这类 400 自动关掉思考再发一次——这一轮一定能说完。
+      // 用户看到的是「模型调用失败」。工具其实已经执行过了，没理由让这句回复消失。
+      // 所以：这类 400 自动关掉思考再发一次——这一轮一定能说完。
       if (/reasoning_(text|content).{0,40}must be passed back/i.test(message)) {
         const relaxed = {
           ...responseBody,
           reasoning: { effort: 'none' },
           input: responseBody.input.filter((item) => item?.type !== 'reasoning')
         }
-        protocolLog('[responses] 思考回传被拒，已关闭思考重试一次：' + message.slice(0, 160))
-        data = await request(endpoint, { apiKey, body: relaxed })
-        return fromResponse(data, model)
+        try {
+          protocolLog('[responses] 思考回传被拒，已关闭思考重试一次：' + message.slice(0, 160))
+          data = await request(endpoint, { apiKey, body: relaxed })
+          return fromResponse(data, model)
+        } catch (err2) {
+          protocolLog('[responses] 关闭思考后仍失败：' + String((err2 && err2.message) || err2).slice(0, 200))
+          throw err2
+        }
       }
-      protocolLog('[responses] 请求失败 ' + JSON.stringify({
-        types: responseBody.input.map((x) => x?.type || x?.role),
-        reasoning: responseBody.input.filter((x) => x?.type === 'reasoning').length,
-        summary: responseInputSummary(responseBody.input),
-        error: message.slice(0, 300)
-      }))
+      try {
+        protocolLog('[responses] 请求失败 ' + JSON.stringify({
+          types: responseBody.input.map((x) => x?.type || x?.role),
+          reasoning: responseBody.input.filter((x) => x?.type === 'reasoning').length,
+          summary: responseInputSummary(responseBody.input),
+          error: message.slice(0, 300)
+        }))
+      } catch (_) {}
       throw err
     }
     return fromResponse(data, model)
   }
   const data = await request(`${normalize(baseUrl)}/chat/completions`, { apiKey, body })
+  return fromChatCompletion(data, model)
+}
+
+function fromChatCompletion(data, model) {
   const choice = data?.choices?.[0] || {}
   const msg = choice.message || {}
   const raw = Array.isArray(msg.tool_calls) ? msg.tool_calls : []

@@ -1,7 +1,7 @@
 /**
  * 记忆命令：list/search/add/extract/del/clear，并显示向量状态。
  *
- * 记忆是「场景 + 事实 + 维度」：每条带 scene（当时的情境氛围）
+ * 记忆是「场景 + 事实 + 维度」（2026-09-12）：每条带 scene（当时的情境氛围）
  * 与 meaning/confidence，加权出综合分。列表里用 [确信]/[记得]/[模糊] 示意——
  * 这个分**不用于筛选**，只影响召回注入时的口吻。
  */
@@ -43,10 +43,10 @@ export function registerMemoryCommands(router) {
   /**
    * 发一条**纯通知**：发送失败只记日志，绝不向上抛。
    *
-   * 为何要单独抽：导入会话后那条「正在补记忆…」被通道限流卡了
-   * 3 分钟，最后抛了「发送失败（可能触发通道限流）」——异常冒到 /import 的 catch，
+   * 为何要单独抽（2026-09-14 实测踩到）：导入会话后那条「正在补记忆…」被微信限流卡了
+   * 3 分钟，最后抛了「发送失败（可能触发微信限流）」——异常冒到 /import 的 catch，
    * 用户看到「导入失败」，而补记忆**一次都没跑**，之后所有召回全部未命中。
-   * 通知发送失败时继续执行实际工作。
+   * 教训：**“告诉用户我正要干什么”这条消息失败，不该取消我正要干的事。**
    */
   const notify = async (services, text) => {
     try {
@@ -204,7 +204,7 @@ export function registerMemoryCommands(router) {
         const msgs = services.history.list(inbound.userId, session.id)
         if (!msgs.length) return reply('当前会话还没有内容。')
         // 带真实时间给抽取器（拿不到可信时间的消息不会加前缀），
-        // 否则它只能靠正文猜时间——曾经生成过「凌晨一点多」这种无从核实的细节。
+        // 否则它只能靠正文猜时间——实测猜出过「凌晨一点多」这种无从核实的细节。
         const { text: conv, from, to } = toExtractText(msgs, { maxChars })
         // 抽取只送**最后** maxExtractChars 字。会话一长，这个截断会静默吃掉前面全部内容，
         // 而返回值照样有新增，看不出「只抽了尾巴」——所以这里要说破，并指向 /mem backfill。
@@ -236,7 +236,7 @@ export function registerMemoryCommands(router) {
             lines2.push('· ' + tag(m) + clip(m.text, 50))
           }
           // 回执里**不内联场景**：12 条各带一段「（那时：…）」会把回执挤成一片，
-          // 而且按字数硬切会把句子砍在词中间（曾出现「…语气是随」这种断头话）。
+          // 而且按字数硬切会把句子砍在词中间（实测出现过「…语气是随」这种断头话）。
           // 场景与原文出处属于详情，去 /mem show 看。
           if (added.length) lines2.push('', '场景与原文出处：/mem show <序号>（序号按 /mem 列表算，不是这里的序号）')
           lines = lines2

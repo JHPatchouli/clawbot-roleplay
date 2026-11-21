@@ -4,13 +4,13 @@
  * 多租户（P7）：所有记忆归属 ownerId（= userId）。
  *   写入时打归属；列表/检索只返回「自己的 + 共享的」；删除只能删自己的。
  *
- * 一条记忆长什么样：**不是一条干巴巴的文字陈述，而是场景关联的经历**。
+ * 一条记忆长什么样（2026-09-12）：**不是一条干巴巴的文字陈述，而是场景关联的经历**。
  *   text 事实 + scene 当时的情境氛围 + meaning/confidence 两个维度 → 加权出 score 综合分。
  *   综合分**不当闸门**，只决定召回时用什么口吻注入（[确信]/[记得]/[模糊]），
  *   用来**引导思维链走向**（确信的当事实用，模糊的只当一点印象）。
  *   详见 memory/score.js。
  *
- * 与人设的关系：
+ * 与人设的关系（2026-09-12）：
  *   记忆记的是「之后真实发生过什么」，权重高于角色卡的「初始设定」；
  *   但**冲突必须有来由**——抽取时把人设一起喂给模型，要求「与设定相反的事实必须连起因一起记」，
  *   只看得到结论、看不出起因的**不入库**（见 prompts/index.js 的 buildExtractSystem）；
@@ -23,7 +23,7 @@
  *   ④ 去重与入库共用同一个 embedding，省掉「每个候选多调一次向量接口」
  *      （唯一的例外：带场景的条目会**多算一个**带场景的入库向量，见 retrieveText 注释）
  *
- * 召回管线：
+ * 召回管线（2026-09-12，学自 AstrBot 的长期记忆）：
  *   稠密（余弦）+ **稀疏（BM25）** → **RRF 融合** → 可选 **rerank** → 取 Top-K。
  *   详见 memory/retrieval.js（为何用 RRF）与 memory/rerank.js。
  *   附带好处：没配向量模型时召回不再直接失效，稀疏那一路照样能跑。
@@ -58,7 +58,7 @@ function normTime(v) {
 }
 
 /**
- * 会话隔离——规则与取舍见 createMemory 里的 scopeOff/useSession/sessionOk。
+ * 会话隔离（2026-09-14）——规则与取舍见 createMemory 里的 scopeOff/useSession/sessionOk。
  *
  * 为何要隔离：不同会话常常在演**不同的故事线**（一个日常、一个别线），
  * 记忆混在一起会让 A 线的约定搬进 B 线。所以默认一条记忆只属于抽出它的那个会话。
@@ -82,7 +82,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
   const col = store.collection('memories')
   const scoped = (userId) => scopedCollection(store, 'memories', userId)
   const memCfg = () => config.memory || {}
-  // 会话隔离
+  // 会话隔离（2026-09-14）
   //
   // 为何要隔离：不同会话常常在演**不同的故事线**（一个日常、一个别线），
   // 记忆混在一起会让 A 线的约定搬进 B 线。所以默认一条记忆只属于抽出它的那个会话。
@@ -178,7 +178,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
     /**
      * 删除某个会话的**独占**记忆与它们的向量（全局的、别的会话的、共享的都不动）。
      *
-     * 为什么需要它：`/session del` 以前只删会话记录，
+     * 为什么需要它（2026-09-14 用户指出）：`/session del` 以前只删会话记录，
      * 对话历史、这个会话抽出来的记忆、以及它们的向量全都留在库里。
      * 而记忆是按会话隔离的——这些记忆**在哪个会话里都看不到**（成了「孤儿」），
      * 又无法用 /mem 的序号删（列表里根本不出现），只能靠外部脚本清理。
@@ -191,7 +191,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
       const col = scoped(userId)
       for (const m of col.list()) {
         if (m.sessionId !== sessionId) continue
-        // remove() 对共享/他人的条目会返回 false —— 未删除的条目不计入结果
+        // remove() 对共享/他人的条目会返回 false —— 别把没删掉的算进计数里
         if (!col.remove(m.id)) continue
         if (vectorStore.get(m.id)) {
           vectorStore.remove(m.id)
@@ -205,7 +205,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
     /**
      * 给「还没有向量」的记忆补算向量。
      *
-     * 为什么需要它：导入快照时**只导入记忆本体，不导入向量**——
+     * 为什么需要它（2026-09-14 查证）：导入快照时**只导入记忆本体，不导入向量**——
      * 导入器的 COLLECTIONS 里根本没有 vectors，快照里的 vectors 数组被直接丢掉。
      * 没有向量的记忆会「看得到但检索不到」：稠密那一路全靠 vectorStore，
      * 只剩 BM25 关键词那一路能召回（换个说法就找不到了）；而且余弦去重对它无效，
@@ -341,7 +341,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
      *   minChars 可覆盖配置里的阈值（调用方在本轮对方明确要求记住时会调低）
      *   sourceFrom/sourceTo 是这段对话发生在什么时候（由 chat/history.toExtractText 算出），
      *     会写进每条新记忆。一片文本里可能聊到好几件事，所以给的是**区间**，
-     *     与 同类框架 的 `Source time: <区间>` 同思路：宁可给得粗，也不逐条猜。
+     *     与 AstrBot 的 `Source time: <区间>` 同思路：宁可给得粗，也不逐条猜。
      */
     async extractFromConversation(conversationText, { userId = null, characterId = null, sessionId = null, character = null, minChars = null, sourceFrom = null, sourceTo = null } = {}) {
       const cfg = memCfg()
@@ -368,7 +368,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
       })
       // 没拿到可用 JSON 时**必须留痕**。以前这里直接当成「没有可记忆的事实」，
       // 日志上只有「候选 0，入库 0」——与「模型压根没返回 JSON」完全分不清，
-      // 于是「记忆一直不涨」会被误判成「闲聊没什么好记的」。
+      // 于是「记忆一直不涨」会被误判成「闲聊没什么好记的」（2026-09-14 实测踩到）。
       const raw = res && res.json && Array.isArray(res.json.memories) ? res.json.memories : []
       if (!raw.length && !(res && res.json)) {
         logger.warn(
@@ -517,7 +517,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
     /**
      * 当场记住（供 `remember` 工具用）。
      *
-     * 为何要绕开抽取管线：抽取有一整排闸门——每 N 轮才触发一次、
+     * 为何要绕开抽取管线（2026-09-12）：抽取有一整排闸门——每 N 轮才触发一次、
      * 增量还得凑够 extractMinChars、再由模型自己判断「值不值得记」。
      * 于是「我让你记住 xx」这种**明确要求**也可能沾不上：要么拖几轮，要么被当成不重要丢掉。
      * 这里直接写：不卡周期、不卡长度，意义/置信度按「亲口要求」给满。
@@ -573,7 +573,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
     /**
      * 混合检索（召回管线的核心）：稠密 + 稀疏 → RRF 融合 → 可选 rerank。
      *
-     * 为何两路都要（学自 同类框架）：
+     * 为何两路都要（学自 AstrBot）：
      *   稠密向量擅长「换个说法也能想起来」，但对专有名词/约定不敏感；
      *   BM25 擅长关键词命中（人名、地名、「靠窗的位置」这种约定），但对改写无能为力。
      *   RRF 按名次融合，零调参、对两路分数的量纲免疫（见 memory/retrieval.js）。
@@ -581,7 +581,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
      * 稀疏那一路用**相对**下限 `sparseMinRatio`（分数不到最高分的一定比例就不要）：
      * RRF 只看名次，若不设下限，一个无关但恰好共用一个词的记忆会靠「BM25 第 1 名」
      * 压过真正相关的稠密命中。用相对值是因为 BM25 打分本身依赖语料规模
-     * （同一条命中在 N=2 里 1.22 分、在 N=101 里 6.02 分），写死绝对分必错。
+     * （实测同一条命中在 N=2 里 1.22 分、在 N=101 里 6.02 分），写死绝对分必错。
      *
      * 另外给稀疏降权（`sparseWeight`）：有稠密结果时向量是主信号，稀疏只是补充。
      *
@@ -677,7 +677,7 @@ export function createMemory({ store, providers, providerStore, embedder, vector
 
     /**
      * 检索工具用：把命中的记忆连**场景与原文出处**一起给模型看。
-     * 学自 同类框架 的做法——自动注入只给少量摘要，量大的细节留给模型按需检索。
+     * 学自 AstrBot 的做法——自动注入只给少量摘要，量大的细节留给模型按需检索。
      */
     async searchForTool(query, { userId = null, characterId = null, sessionId = null, k = 5 } = {}) {
       const hits = await api.retrieve(query, { userId, characterId, sessionId, k })

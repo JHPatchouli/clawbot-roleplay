@@ -1,7 +1,7 @@
 /**
  * 委托器：把「需要动手做」的任务交给一个**成熟的 agent 框架**去干（默认 Claude Agent SDK）。
  *
- * 设计立场：我们的框架不自己重造一套代码执行沙箱，
+ * 设计立场（2026-09-15 用户定的）：我们的框架不自己重造一套代码执行沙箱，
  *   而是当「导演」——模型自己判断这件事该不该外包，然后委托出去、拿回结果、用自己的口吻说出来。
  *   理由：成熟框架已经带了「写文件 → 跑命令 → 看报错 → 改 → 再跑」的完整循环与工具集，
  *   自己实现一遍必然更弱（我们只有 web_fetch/file_*，做不了多步）。
@@ -69,7 +69,7 @@ const MAX_STDERR_LINES = 12
  *   · 撞到往返上限（框架抛 "Reached maximum number of turns"）
  *   · 一轮跑超时被中止（硬超时到了，但会话还在、活干了一半）
  * 反过来，缺 Key / 框架没装 / 会话丢失这类续跑没意义 → 不白花钱。
- * ⚠️ 「超时」这条是 实际运行补上的：那次第一轮跑到 180s 被硬停，
+ * ⚠️ 「超时」这条是 2026-09-16 真机实测补上的：那次第一轮跑到 180s 被硬停，
  *    它已经下了 20 个产物（5 张图）却**没人接着干**，等于白扔了那一轮。
  */
 const RESUMABLE_ERROR = /maximum number of turns|\bturns?\b|超时|aborted|timed?\s?out/i
@@ -121,7 +121,7 @@ export function createDelegator({ dataDir, config, logger, providerStore }) {
   /**
    * 干完活之后的回调（由 app.js 注入）。
    *
-   * 为什么要有它：委托一跑就是几分钟，而任务在聊天流程中执行——
+   * 为什么要有它（2026-09-16 用户要求）：委托一跑就是几分钟，而她是**在聊天里**干活——
    * 把这一轮钉住几分钟，对方就只能盯着「正在输入」发呆。改成后台跑：
    * 她先回一句「我去弄一下」，干完由回调把结果交回给她，她再自然地说给对方。
    */
@@ -134,7 +134,7 @@ export function createDelegator({ dataDir, config, logger, providerStore }) {
   /**
    * 队列泵：同一时刻只跑一件。
    *
-   * 为什么串行：框架自己就要起 CLI 子进程、吃内存（单个任务可能占用数百 MB 内存），
+   * 为什么串行：框架自己就要起 CLI 子进程、吃内存（实测一个任务几百 MB），
    * 并发跑两个容易把容器拖死；账单也难控。排队比拒绝体验好，但也不能无限排。
    */
   async function pump() {
@@ -168,7 +168,7 @@ export function createDelegator({ dataDir, config, logger, providerStore }) {
       if (cfg().enabled === false) return { ok: false, reason: '已关闭（/agent on）' }
       if (!fs.existsSync(runnerPath())) return { ok: false, reason: 'runner 缺失：' + runnerPath() }
       if (!fs.existsSync(sdkEntry())) {
-        return { ok: false, reason: 'agent 框架未安装（安装目录：' + installDir() + '）' }
+        return { ok: false, reason: 'agent 框架未安装（见 docs §10.23：装到 ' + installDir() + '）' }
       }
       if (!keyFor()) return { ok: false, reason: '缺少模型 Key（/key set）' }
       return { ok: true }
@@ -211,8 +211,8 @@ export function createDelegator({ dataDir, config, logger, providerStore }) {
      * 最坏情况要花多久（含续跑与优雅收尾的余量）。
      *
      * 调用方（delegate_task 工具）拿它去**申请延长本轮消息处理的时限**。
-     * 不申请会怎样：通道给的时限比委托预算短，
-     * 于是委托**必然**被判「消息处理超时」，表现为一句报错，
+     * 不申请会怎样（2026-09-16 线上实测）：通道给的时限比委托预算短，
+     * 于是委托**必然**被判「消息处理超时」，用户看到的是一句报错，
      * 而活还在后台跑、跑完的结果没处可去。
      * 算法：每轮硬超时 × (1+续跑次数) + 每轮收尾余量 + 5s 余量。
      */
@@ -424,7 +424,7 @@ export function createDelegator({ dataDir, config, logger, providerStore }) {
       }
 
       // 续跑：跑到 maxTurns 上限时**接着同一个会话继续**（而不是从零重来）。
-      // 实际运行中的毛病：一个「找图」任务在第 8 轮被硬停，8 轮里做的事**全被丢掉**，
+      // 线上实测的毛病：一个「找图」任务在第 8 轮被硬停，8 轮里做的事**全被丢掉**，
       // 用户只看到「找人帮忙了但没找到」。提高上限只能延后问题（任务更难就再撞），
       // 真正管用的是「允许接着干」+「无论如何把已经做的交回来」。
       const passes = []

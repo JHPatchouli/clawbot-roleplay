@@ -32,11 +32,11 @@ function maybeAdoptCharacter(services, userId, chars) {
 /**
  * 发一条**纯通知**消息：发送失败只记日志，绝不向上抛。
  *
- * 为何单独抽出来：导入会话后那条「正在补记忆…」原本在
- * try **外面**，而被通道限流卡了 3 分钟后抛了「发送失败（可能触发通道限流）」——
+ * 为何单独抽出来（2026-09-14 实测踩到）：导入会话后那条「正在补记忆…」原本在
+ * try **外面**，而被微信限流卡了 3 分钟后抛了「发送失败（可能触发微信限流）」——
  * 异常一路冒到 /import 的 catch，用户看到「导入失败」，而补记忆**一次都没跑**，
  * 库是空的，于是之后所有召回全部未命中。
- * 通知发送失败时继续执行实际工作。
+ * 教训：**“告诉用户我正要干什么”这条消息失败，不该取消我正要干的事。**
  */
 async function notify(services, text) {
   try {
@@ -49,15 +49,15 @@ async function notify(services, text) {
 /**
  * 导入会话后**自动补记忆**。
  *
- * 场景：对方把旧客户端（旧客户端）删了，只剩一份导出的对话 JSON——
+ * 场景（2026-09-14）：对方把旧客户端（AstroBot）删了，只剩一份导出的对话 JSON——
  * 记忆是聊出来的累积状态，不在导出文件里，所以「导入会话」本身补不回记忆，
  * 必须回头从对话正文里重新抽一遍。这一步以前没有，导入完就只是多了一段历史。
  *
  * 会切片逐段抽（见 memory.backfillFromMessages），所以耗时按段数走，先回执再干活。
  *
  * ⚠️ msgs 必须由调用方把「**刚刚导入的那批消息**」传进来，而不是回头读 history：
- *   导入回执要分成好几段发，通道限流时可能拖几十秒到几分钟；这期间对方只要说一句，
- *   chat/history 的 MAX_TURNS=40 就会把前面挤掉（89 条被截成 40 条，
+ *   导入回执要分成好几段发，微信限流时可能拖几十秒到几分钟；这期间对方只要说一句，
+ *   chat/history 的 MAX_TURNS=40 就会把前面挤掉（2026-09-14 实测：89 条被截成 40 条，
  *   于是只能抽出 4 条，而且抽到的还是当天那几句困惑对话）。
  */
 async function backfillSessionMemories(services, inbound, session, msgs) {
@@ -86,7 +86,7 @@ async function backfillSessionMemories(services, inbound, session, msgs) {
     } else {
       // ⚠️ 这里**故意把列表并成一行**，不要改成一行一条：
       // 微信发送是按换行分段、**一段一条消息**，而限流最狠时是 1 条/15 秒——
-      // 列 12 条就要 3 分钟才发得完。
+      // 列 12 条就要 3 分钟才发得完（2026-09-14 实测就卡在这上面）。
       // 并成一行既不容易被限流卡，也不至于刷屏。
       const head = res.added.slice(0, 5).map((m, i) => (i + 1) + '. ' + clip(m.text, 26))
       lines.push(head.join('　'))
@@ -219,7 +219,7 @@ export function registerImportExportCommands(router) {
           results.push('系统设置已导入')
         } else if (p.kind === 'providers') {
           const n = services.providerStore.importProviders(pending.providers || {})
-          results.push('Provider 导入 ' + n + ' 个（省略后的密钥不覆盖本地）')
+          results.push('Provider 导入 ' + n + ' 个（脱敏密钥不覆盖本地）')
         } else if (p.kind === 'backup') {
           if (pending.config) {
             services.configStore.set(pending.config)
@@ -278,7 +278,7 @@ export function registerImportExportCommands(router) {
         }
         // 数据已经落盘了，从这里开始发的都是**回执**：
         // ⚠️ 回执发送失败绝不能再说成「导入失败」——用户会以为白导了一次，
-        // 实际数据好好地在库里。
+        // 实际数据好好地在库里（2026-09-14 实测踩到，见 backfillSessionMemories 的注释）。
         await notify(services, lines.join('\n'))
         // 补记忆放在回执之后：切片抽取要跑好几轮模型调用，不能把导入回执一起拖住
         if (backfillSession) await backfillSessionMemories(services, inbound, backfillSession.session, backfillSession.messages)
@@ -322,40 +322,40 @@ export function registerImportExportCommands(router) {
       const reply = services.reply
       const what = (args[0] || 'roleplay').toLowerCase()
       const withSecrets = args.includes('full') || args.includes('--with-secrets')
-      const base = { app: 'demo', exportedAt: Date.now() }
+      const base = { app: 'chinoai', exportedAt: Date.now() }
 
       if (what === 'roleplay' || what === 'rp') {
         const snap = exportSnapshot(store, inbound.userId)
-        return sendJsonExport(services, inbound, 'app-roleplay-' + stamp() + '.json', snap)
+        return sendJsonExport(services, inbound, 'chinoai-roleplay-' + stamp() + '.json', snap)
       }
       if (what === 'settings' || what === 'config') {
-        const payload = { ...base, kind: 'app-settings', version: 1, config: services.configStore.get() }
-        return sendJsonExport(services, inbound, 'app-settings-' + stamp() + '.json', payload)
+        const payload = { ...base, kind: 'chinoai-settings', version: 1, config: services.configStore.get() }
+        return sendJsonExport(services, inbound, 'chinoai-settings-' + stamp() + '.json', payload)
       }
       if (what === 'providers') {
-        const payload = { ...base, kind: 'app-providers', version: 1, active: services.providerStore.activeId, providers: services.providerStore.export({ withSecrets }).providers }
-        return sendJsonExport(services, inbound, 'app-providers-' + stamp() + '.json', payload)
+        const payload = { ...base, kind: 'chinoai-providers', version: 1, active: services.providerStore.activeId, providers: services.providerStore.export({ withSecrets }).providers }
+        return sendJsonExport(services, inbound, 'chinoai-providers-' + stamp() + '.json', payload)
       }
       if (what === 'memories' || what === 'mem') {
-        const payload = { ...base, kind: 'app-memories', version: 1, memories: services.memory.list(inbound.userId) }
-        return sendJsonExport(services, inbound, 'app-memories-' + stamp() + '.json', payload)
+        const payload = { ...base, kind: 'chinoai-memories', version: 1, memories: services.memory.list(inbound.userId) }
+        return sendJsonExport(services, inbound, 'chinoai-memories-' + stamp() + '.json', payload)
       }
       if (what === 'summaries' || what === 'sum') {
-        const payload = { ...base, kind: 'app-summaries', version: 1, summaries: services.summary.list() }
-        return sendJsonExport(services, inbound, 'app-summaries-' + stamp() + '.json', payload)
+        const payload = { ...base, kind: 'chinoai-summaries', version: 1, summaries: services.summary.list() }
+        return sendJsonExport(services, inbound, 'chinoai-summaries-' + stamp() + '.json', payload)
       }
       if (what === 'chat' || what === 'session') {
         const session = services.chatSessions.current(inbound.userId)
         const messages = services.history.list(inbound.userId, session.id)
         const payload = {
           ...base,
-          kind: 'app-session',
+          kind: 'chinoai-session',
           version: 1,
           source: 'clawbot',
           session: { id: session.id, name: session.name, userName: session.userName || '' },
           messages
         }
-        return sendJsonExport(services, inbound, 'app-session-' + stamp() + '.json', payload)
+        return sendJsonExport(services, inbound, 'chinoai-session-' + stamp() + '.json', payload)
       }
       if (what === 'all') {
         // 只导出自己的会话（之前会把所有用户的历史一起打包）
@@ -364,7 +364,7 @@ export function registerImportExportCommands(router) {
         for (const s of sessions) histories[s.id] = store.get('chat:' + s.userId + ':' + s.id, [])
         const payload = {
           ...base,
-          kind: 'app-backup',
+          kind: 'chinoai-backup',
           version: 1,
           config: services.configStore.get(),
           providers: services.providerStore.export({ withSecrets: false }).providers,
@@ -372,13 +372,13 @@ export function registerImportExportCommands(router) {
           sessions,
           histories
         }
-        return sendJsonExport(services, inbound, 'app-backup-' + stamp() + '.json', payload)
+        return sendJsonExport(services, inbound, 'chinoai-backup-' + stamp() + '.json', payload)
       }
       await reply(
         '导出（JSON 文件）：\n' +
           '/export roleplay　角色卡/世界书/记忆\n' +
           '/export settings　系统设置\n' +
-          '/export providers　模型服务商（密钥省略）\n' +
+          '/export providers　模型服务商（密钥脱敏）\n' +
           '/export providers full　含密钥\n' +
           '/export chat　当前会话（含思考链）\n' +
           '/export memories　记忆\n' +

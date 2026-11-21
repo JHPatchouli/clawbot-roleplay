@@ -3,15 +3,15 @@
  *
  * 为什么不放进 config.json：
  *   `/export settings` 会把 config 原文导出并发到聊天里，密钥放那里等于到处可见。
- *   单独存一份、单独省略，与 providers.json（API Key）同一思路。
+ *   单独存一份、单独脱敏，与 providers.json（API Key）同一思路。
  */
 import fs from 'node:fs'
 import path from 'node:path'
 
 const DEFAULTS = {
-  // 联网搜索：provider 可选 bocha / tavily / brave / serper / searxng
+  // 联网搜索：provider 可选 bocha / tavily / brave / serper / searxng / deepseek
   // 默认 bocha —— 本项目面向国内场景（模型也是 DeepSeek/硅基流动），
-  // 中文内容覆盖与合规都更合适；自建或商用搜索服务可在配置中替换。
+  // 中文内容覆盖与合规都更合适；实测 api.bochaai.com 在本机 426ms 可达。
   web: { provider: 'bocha', apiKey: '', searxngUrl: '' }
 }
 
@@ -62,7 +62,7 @@ export class ToolStore {
   }
 }
 
-/** 省略展示 */
+/** 脱敏展示 */
 export function maskSecret(k) {
   const s = String(k || '')
   if (!s) return '（未设置）'

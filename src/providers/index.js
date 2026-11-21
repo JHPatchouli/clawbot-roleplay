@@ -10,7 +10,7 @@ import {
 } from './client.js'
 
 /**
- * 「模型一个字都没说」的判定
+ * 「模型一个字都没说」的判定（2026-09-14 线上实测，用户报「模型怎么未返回内容」）
  *
  * 现象：收到的回复是占位文案 `（模型未返回内容）`，日志里那行是
  *   `模型返回 text=9字 思考链=163字 工具调用=0次` —— 9 字就是占位文案自己的长度，
@@ -154,7 +154,7 @@ export function createProviders({ providerStore, logger }) {
       const cfg = requireConf(id)
       const thinking = resolveThinking(id, cfg.chatModel, cfg.thinking)
       const preset = getPreset(id)
-      const responseMode = id === 'deepseek' && preset?.apiMode === 'responses'
+      const responseMode = preset?.apiMode === 'responses'
       const merged = {
         ...(responseMode ? {} : thinking.params || {}),
         ...(extra || {}),
@@ -170,7 +170,7 @@ export function createProviders({ providerStore, logger }) {
       const finalExtra = Object.keys(merged).length ? merged : undefined
       logger.debug(`调用模型 ${id}/${cfg.chatModel} thinking=${JSON.stringify(thinking)} tools=${Array.isArray(tools) ? tools.length : 0}`)
       // max_tokens 是**按模型**合法的：超过该模型的区间直接 400。
-      // 所以先按「本服务商的上限」（catalog 中登记的值）夹一层，
+      // 所以先按「本服务商的上限」（catalog 里实测登记的值）夹一层，
       // 这样配置里写最大值也不会把换服务商后的对话打挂（最多只是没放宽）。
       const sig = id + '|' + cfg.chatModel
       const limit = learnedTokenLimits.get(sig) || outputTokenLimit(id)
@@ -229,15 +229,15 @@ export function createProviders({ providerStore, logger }) {
      * JSON 模式对话：response_format=json_object。
      * 文档提示该模式有概率返回空 content，故带重试。
      *
-     * ⚠️ 还有一种失败不是「有概率」而是**必然**：
+     * ⚠️ 还有一种失败不是「有概率」而是**必然**（2026-09-14 实测）：
      *   思考型模型的**推理内容也计入 completion**。输入一长，推理先把 maxTokens 吃满，
      *   于是 content 要么为空、要么被截断成半截 JSON —— 而**原样重试毫无意义**，
      *   同样的上限必然得到同样的截断（原来的重试就是这种无用重试）。
-     *   同一段 2061 字输入：maxTokens=900 时 completion 正好 900、JSON 解析失败；
+     *   实测同一段 2061 字输入：maxTokens=900 时 completion 正好 900、JSON 解析失败；
      *   把输入缩到 644 字就一切正常（completion 802）。
      *   所以一旦发现「completion 顶到上限」，就**把预算翻倍**再试。
-     *   翻倍一直做到 `maxBudget`（不传就是**该服务商的生成上限**，由 catalog 登记）——
-     *   只翻一次是不够的：补记忆的长片段在翻到 4000 后仍然被思考吃满，
+     *   翻倍一直做到 `maxBudget`（不传就是**该服务商的生成上限**，由 catalog 实测登记）——
+     *   只翻一次是不够的：实测补记忆的长片在翻到 4000 后仍然被思考吃满，
      *   那片就白跑了（限额内“工作确实被截断”，翻倍是找回它们的唯一办法）。
      *   注意单次重试仍然受 `retries` 限制，成本是有界的。
      *   注意 maxTokens 是**上限不是预留**——没用到的部分不额外花钱，
@@ -246,7 +246,7 @@ export function createProviders({ providerStore, logger }) {
      */
     async chatJson({ messages, maxTokens = 800, id, retries = 2, escalate = true, maxBudget } = {}) {
       let budget = maxTokens
-      // 翻倍的终点 = 该服务商的生成上限（登记在 catalog 中），不再写死 8000：
+      // 翻倍的终点 = 该服务商的生成上限（实测登记在 catalog 里），不再写死 8000：
       // 写死的话「把预算翻到上限」永远达不到真上限，长片照样会被思考吃满。
       const ceiling = maxBudget ?? outputTokenLimit(id ?? providerStore.activeId)
       let escalated = 0

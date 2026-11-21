@@ -20,7 +20,7 @@ export const PROVIDER_PRESETS = {
     balancePath: '/user/balance', // 余额接口（相对 API 根域）
     // flash 支持图像理解（vision），v4-pro 不支持
     supportsVisionModel: 'deepseek-flash',
-    // 单次生成上限（max_tokens），以实际验证值为准：
+    // 单次生成上限（max_tokens）。**实测得到，别照抄文档**（2026-09-14）：
     //   逐档探测本端点 → 262144 收下、524288 报 400
     //   「Invalid max_tokens value, the valid range of max_tokens is [1, 393216]」
     //   老文档写的是 8192，差了两个数量级——只有服务商自己的报错算数。
@@ -61,7 +61,7 @@ export function getPreset(id) {
 /**
  * 未知服务商时的保守上限。
  * 为什么不默认写成「最大」：max_tokens 是**按模型**合法的，超过该模型的区间会直接 400。
- * 未验证的服务商使用保守值——宁可少给，也别因为「配置里写着最高值」把整条对话打挂。
+ * 没实测过的家就用保守值——宁可少给，也别因为「配置里写着最高值」把整条对话打挂。
  * （换到没登记的服务商后，若仍超限，providers 会从报错里学下真上限并重试，见 parseMaxTokensLimit。）
  */
 export const DEFAULT_MAX_OUTPUT_TOKENS = 8192

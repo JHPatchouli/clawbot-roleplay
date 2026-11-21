@@ -23,7 +23,7 @@ import path from 'node:path'
 import { enqueue } from '../util/outbox.js'
 import { safeKey } from '../agent/delegate.js'
 
-/** 这些扩展名当作图片发（聊天中直接显示，比「一个文件」体验好） */
+/** 这些扩展名当作图片发（微信里直接显示，比「一个文件」体验好） */
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'])
 
 /** 路径是否在 root 之内（不含 root 本身） */
@@ -123,7 +123,7 @@ export function createSendTools({ dataDir, config, logger, delegator = null }) {
       const sizeText = found.bytes < 1024 ? found.bytes + 'B' : (found.bytes / 1024).toFixed(1) + 'KB'
 
       // ① 有新鲜 context_token：直接发（她这轮还在回话，token 是刚到的）
-      //    ⭐ 失败要**换另一种载体再试一次**：那次图片通道报了
+      //    ⭐ 失败要**换另一种载体再试一次**（2026-09-17 线上）：那次图片通道报了
       //    「媒体上传失败 HTTP 500」，于是落进待发箱——对方要等到下次发消息才收到，
       //    而**文件通道明明是通的**（同一个包里 8MB 的 zip 就发出去了）。
       const carriers = kind === 'image' ? ['image', 'file'] : ['file', 'image']
@@ -133,9 +133,9 @@ export function createSendTools({ dataDir, config, logger, delegator = null }) {
         if (typeof fn !== 'function') continue
         try {
           // ⚠️ **契约：两条通道都按 `fn(name, buf)` 调**（包装函数在 router.js / followup.js）。
-          //    需要避免的问题：图片那条的包装曾写成 `(buf)`，于是这里传的 `name`
-          //    被当成图片内容上传（「photo.jpg」→ 10 字节 → AES 补齐 16 字节），CDN 回 500，
-          //    实际表现成「图片通道永远发不出去、一直退化成文件」。
+          //    踩过的坑（2026-09-17）：图片那条的包装曾写成 `(buf)`，于是这里传的 `name`
+          //    被当成图片内容上传（「chino4.jpg」→ 10 字节 → AES 补齐 16 字节），CDN 回 500，
+          //    线上表现成「图片通道永远发不出去、一直退化成文件」。
           //    自检里断言「传进去的字节数 == 文件字节数」，就是这个坑的护栏。
           await fn(name, buf)
           sent.count += 1
@@ -159,6 +159,7 @@ export function createSendTools({ dataDir, config, logger, delegator = null }) {
       }
       if (failed.length) logger?.warn?.('[send_file] 两种通道都没发出去，改进待发箱：' + failed.join('；'))
 
+      // ② 回落：进待发箱，下次收到消息时补发（与 /export 的「发不出去也不丢」同一条路）
       try {
         enqueue(dataDir, { userId, name, path: found.abs })
         sent.count += 1

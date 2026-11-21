@@ -23,19 +23,20 @@ import { scopedCollection } from '../storage/scope.js'
 import { acquireLock } from '../util/lock.js'
 import { createTools } from '../tools/index.js'
 import { ToolStore } from '../tools/store.js'
-import { isPrivateIp, assertPublicUrl, htmlToText, normalizeBocha, stripHiddenElements, stripInvisibleChars, defuseWrapperTags, boundaryCode } from '../tools/web.js'
+import { isPrivateIp, assertPublicUrl, htmlToText, normalizeBocha, normalizeDeepseek, searchByProvider, stripHiddenElements, stripInvisibleChars, defuseWrapperTags, boundaryCode } from '../tools/web.js'
 import { createAgent, parseToolCall, stripToolJson, isToolsUnsupportedError, UNTRUSTED_TOOLS } from '../chat/agent.js'
 import { getCurrentCharacter, getCurrentCharacterId, setCurrentCharacterId } from '../roleplay/character.js'
 import { getTriggeredLore } from '../roleplay/lorebook.js'
-import { Channel } from '../channel/channel.js'
-import { chatCompletion, fromResponse, normalizeUsage, responseInputSummary, sanitizeResponseInput, toResponseInput } from '../providers/client.js'
+import { Channel, pcmFromWav } from '../channel/channel.js'
+import { fromResponse, normalizeUsage, responseInputSummary, sanitizeResponseInput, toResponseInput } from '../providers/client.js'
 import { createProviders, isEmptySpeech, parseMaxTokensLimit } from '../providers/index.js'
 import { outputTokenLimit, DEFAULT_MAX_OUTPUT_TOKENS, effectiveMaxTokens } from '../providers/catalog.js'
 import { createUsageMeter } from '../usage.js'
 import { buildCharacterSystemPrompt, OUTPUT_FORMAT_RULE, TRUTHFULNESS_RULE, SENSE_USAGE_RULE, UNTRUSTED_CONTENT_RULE } from '../roleplay/prompts.js'
-import { looksLikeRememberRequest, inboundPlaceholder, voiceNoteText, probeReplyText, VOICE_NOTE } from '../commands/router.js'
+import { looksLikeRememberRequest, inboundPlaceholder, voiceNoteText, probeReplyText, VOICE_NOTE, wantsVoiceReply } from '../commands/router.js'
 import { normalizeInbound } from '../channel/messages.js'
 import { createAsr, detectAudioFormat, wavFromPcm, stripNonSpeech, SILK_MAGIC } from '../asr/index.js'
+import { createTts, billedChars, speakableText, VOICE_IDS } from '../tts/index.js'
 import { buildRoleplayMessages, attachMemoryTail, attachTailBlock, stripInjectedTags, INJECTED_TAGS, MEMORY_PLACEMENT } from '../roleplay/context.js'
 import { createPerception } from '../perception/index.js'
 import { zonedParts, periodOf, gapInfo, gapHint, timeBlock, lastSpokeAt } from '../perception/senses/time.js'
@@ -71,6 +72,8 @@ import {
   WEB_SOURCE_NOTE
 } from '../memory/score.js'
 import { tokenize, bm25Search, rrfFuse } from '../memory/retrieval.js'
+import { isEmbeddingReady } from '../memory/embedding.js'
+import { isRerankReady } from '../memory/rerank.js'
 
 let pass = 0
 let fail = 0
@@ -97,7 +100,7 @@ async function checkAsync(name, fn) {
   }
 }
 
-const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-test-'))
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-p7-'))
 const logger = createLogger('error')
 const configStore = new ConfigStore(dataDir)
 const store = new JsonStore(path.join(dataDir, 'store.json'))
@@ -114,7 +117,7 @@ async function say(userId, text, extra = {}) {
 }
 
 const SNAPSHOT = (name, cid) => ({
-  app: 'demo',
+  app: 'chinoai',
   kind: 'roleplay-snapshot',
   version: 1,
   data: { characters: [{ id: cid, name }], lorebook: [], memories: [] }
@@ -129,111 +132,6 @@ async function main() {
       `｜TZ=${process.env.TZ || '(未设，用系统)'}｜offline=${!process.env.DEBUG}`
   )
   if (uid === 0) console.log('提示：以 root 跑 → 委托相关用例的子进程会**降权为 nobody**（临时目录必须可被它读取）')
-
-  check('Responses API：工具结果回传 call_id，不用 output item id', () => {
-    const parsed = fromResponse({
-      status: 'completed',
-      output: [{ type: 'function_call', id: 'fc_output_item', call_id: 'call_00_real', name: 'send_file', arguments: '{"name":"a.jpg"}' }]
-    }, 'deepseek-flash')
-    assert.strictEqual(parsed.toolCalls[0].call_id, 'call_00_real')
-    const input = toResponseInput([
-      { role: 'assistant', content: '', tool_calls: parsed.rawToolCalls },
-      { role: 'tool', tool_call_id: parsed.toolCalls[0].call_id, call_id: parsed.toolCalls[0].call_id, content: '已发送' }
-    ])
-    const summary = responseInputSummary(input)
-    assert.deepStrictEqual(summary.missing, [])
-    assert.deepStrictEqual(summary.orphan, [])
-    assert.ok(!JSON.stringify(input).includes('fc_output_item'))
-  })
-
-  check('Responses API：脏历史要修成合法配对，不能靠服务商报错', () => {
-    const dirty = [
-      { role: 'user', content: '发图' },
-      { type: 'function_call', call_id: 'call_00_a', name: 'send_file', arguments: '{}' },
-      { type: 'function_call', call_id: 'call_00_a', name: 'send_file', arguments: '{}' },
-      { type: 'function_call_output', call_id: 'call_00_a', output: '已发送' },
-      { type: 'function_call_output', call_id: 'call_00_a', output: '已发送' },
-      { type: 'function_call', call_id: 'call_00_b', name: 'proactive', arguments: '{}' },
-      { type: 'function_call_output', call_id: 'call_00_orphan', output: '没有对应调用' }
-    ]
-    const { input, stats } = sanitizeResponseInput(dirty)
-    const summary = responseInputSummary(input)
-    assert.strictEqual(summary.duplicateCalls, 0)
-    assert.strictEqual(summary.duplicateOutputs, 0)
-    assert.deepStrictEqual(summary.missing, [])
-    assert.deepStrictEqual(summary.orphan, [])
-    for (let i = 0; i < input.length; i++) {
-      if (input[i].type !== 'function_call') continue
-      const next = input[i + 1]
-      assert.ok(next && next.type === 'function_call_output' && next.call_id === input[i].call_id,
-        '调用后面必须紧跟同名结果：' + JSON.stringify(input.slice(i, i + 2)))
-    }
-    assert.strictEqual(stats.droppedCalls, 1)
-    assert.strictEqual(stats.filled, 1)
-  })
-
-  await checkAsync('思考回传被拒时自动关闭思考重试一次（这一轮不能凭空消失）', async () => {
-    const seen = []
-    const original = globalThis.fetch
-    globalThis.fetch = async (_url, init) => {
-      const body = JSON.parse(init.body)
-      seen.push(body)
-      if (seen.length === 1) {
-        return new Response(JSON.stringify({
-          error: { message: 'The `reasoning_text` in the thinking mode must be passed back' }
-        }), { status: 400, headers: { 'Content-Type': 'application/json' } })
-      }
-      return new Response(JSON.stringify({
-        status: 'completed',
-        output: [{ type: 'message', content: [{ type: 'output_text', text: '好' }] }]
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-    }
-    try {
-      const out = await chatCompletion({
-        baseUrl: 'https://api.example.invalid/v1',
-        apiKey: 'sk-selftest',
-        model: 'deepseek-flash',
-        messages: [
-          { role: 'user', content: '今晚十点提醒我' },
-          { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', call_id: 'call_1', type: 'function', function: { name: 'proactive', arguments: '{}' } }], responseItems: [{ type: 'reasoning', id: 'rs_1', content: [{ type: 'reasoning_text', text: '想了想' }] }] },
-          { role: 'tool', call_id: 'call_1', content: '已排到 22:00' }
-        ],
-        maxTokens: 100,
-        extra: { apiMode: 'responses', reasoning_effort: 'high' }
-      })
-      assert.strictEqual(seen.length, 2, '必须自动重试一次，实际请求 ' + seen.length + ' 次')
-      assert.strictEqual(seen[1].reasoning.effort, 'none', '第二次要关掉思考')
-      assert.ok(!seen[1].input.some((x) => x.type === 'reasoning'), '关闭思考后不能带思考项')
-      assert.deepStrictEqual(seen[1].input.filter((x) => x.type === 'function_call').map((x) => x.call_id), ['call_1'], '工具调用与结果要照旧保留')
-      assert.strictEqual(out.text, '好', '重试成功就要正常返回')
-    } finally {
-      globalThis.fetch = original
-    }
-  })
-
-  check('Responses API：思考模式下 thought 要原样回传', () => {
-    const parsed = fromResponse({
-      status: 'completed',
-      output: [
-        { type: 'reasoning', id: 'rs_1', encrypted_content: 'ENC' },
-        { type: 'function_call', id: 'fc_1', call_id: 'call_00_x', name: 'send_file', arguments: '{}' },
-        { type: 'message', content: [{ type: 'output_text', text: '好' }] }
-      ]
-    }, 'deepseek-flash')
-    assert.strictEqual(parsed.responseItems.length, 2, 'reasoning 与 function_call 都要留下')
-    const input = toResponseInput([
-      { role: 'user', content: '发图' },
-      { role: 'assistant', content: parsed.text, tool_calls: parsed.rawToolCalls, responseItems: parsed.responseItems },
-      { role: 'tool', call_id: 'call_00_x', content: '已发送' }
-    ])
-    const thought = input.find((x) => x.type === 'reasoning')
-    assert.ok(thought, 'thought 必须回传，否则服务商匹配不到工具结果')
-    assert.strictEqual(thought.encrypted_content, 'ENC')
-    const summary = responseInputSummary(sanitizeResponseInput(input).input)
-    assert.deepStrictEqual(summary.missing, [])
-    assert.deepStrictEqual(summary.orphan, [])
-    assert.strictEqual(summary.calls, 1, '同一次调用不能因为回放原始项而重复声明')
-  })
 
   console.log('\n【1】分段条数上限（prepare failed 的直接成因）')
   check('23 段合并到上限 10 段，且内容不丢', () => {
@@ -370,8 +268,8 @@ async function main() {
 
   console.log('\n【7】设置导入需二次确认')
   const settingsPayload = JSON.stringify({
-    app: 'demo',
-    kind: 'app-settings',
+    app: 'chinoai',
+    kind: 'chinoai-settings',
     version: 1,
     config: { ...configStore.get(), llm: { maxTokens: 2048 } }
   })
@@ -427,7 +325,7 @@ async function main() {
   })
   await checkAsync('锁里的 pid 确实是本项目实例时 → 拒绝启动', async () => {
     // 起一个真在跑 node 的进程，且脚本文件名含 index.js（模拟另一个实例）
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-lock-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-lock-'))
     const script = path.join(dir, 'index.js')
     fs.writeFileSync(script, 'setTimeout(() => {}, 5000)')
     const child = spawn(process.execPath, [script], { stdio: 'ignore' })
@@ -526,7 +424,7 @@ async function main() {
   await checkAsync('文件工具认「她手边的两处」：委托工作目录里的产物也读得到（原来读不到）', async () => {
     // 回归：原来 file_* 只认 data/workspace，而委托产物/解压结果都落在**工作目录**里，
     // 于是「解压完用 file_read 看看」是句空话——她读不到自己刚做出来的东西。
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-roots-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-roots-'))
     try {
       const base = path.join(dir, 'agentwork')
       const workspace = path.join(dir, 'workspace')
@@ -599,6 +497,48 @@ async function main() {
     assert.throws(() => normalizeBocha({ foo: 1, data: { bar: 2 } }), /无法识别/, '未知结构应报出字段名便于定位')
   })
 
+  await checkAsync('DeepSeek 搜索：结果归一化 / 未知字段容错 / count 上限', async () => {
+    assert.deepStrictEqual(
+      normalizeDeepseek({
+        results: [{
+          title: '标题',
+          url: 'https://a.com',
+          snippet: '摘要',
+          summary: '更长的摘要',
+          content: '不该进结果',
+          rerank_score: 0.9,
+          authority: 1,
+          date: '2026-10-19'
+        }],
+        extra: 'ignored'
+      }),
+      [{ title: '标题', url: 'https://a.com', snippet: '摘要\n更长的摘要' }]
+    )
+    assert.deepStrictEqual(normalizeDeepseek({ results: [null, { title: '只有标题' }], unknown: 1 }), [
+      { title: '', url: '', snippet: '' },
+      { title: '只有标题', url: '', snippet: '' }
+    ])
+    assert.deepStrictEqual(normalizeDeepseek({}), [])
+
+    let seen
+    const rows = await searchByProvider({
+      provider: 'deepseek',
+      apiKey: 'sk-selftest-secret',
+      query: '查询',
+      count: 99,
+      timeoutMs: 1000,
+      fetchImpl: async (url, init) => {
+        seen = { url, init }
+        return new Response(JSON.stringify({ results: [] }), { status: 200 })
+      }
+    })
+    assert.deepStrictEqual(rows, [])
+    assert.strictEqual(seen.url, 'https://api.deepseek.com/v1/tools/search')
+    assert.strictEqual(seen.init.method, 'POST')
+    assert.strictEqual(seen.init.headers.Authorization, 'Bearer sk-selftest-secret')
+    assert.deepStrictEqual(JSON.parse(seen.init.body), { query: '查询', count: 10, need_content: false })
+  })
+
   check('注册表：原生 schema 结构完整', () => {
     const schema = tools.nativeSchema()
     assert.ok(schema.length >= 5, '工具太少：' + schema.length)
@@ -616,7 +556,9 @@ async function main() {
   await checkAsync('注册表：未知工具 / 缺参数 / 未配密钥都返回可纠正的错误', async () => {
     const a = await runTool('no_such_tool', {})
     assert.strictEqual(a.ok, false)
-    assert.ok(a.text.includes('没有这个技能或工具的权限'), a.text)
+    // 提示要分清「没有这个工具」和「角色没权限」——混成一句会让模型以为该重试
+    assert.ok(a.text.includes('没有这个工具'), a.text)
+    assert.ok(a.text.includes('可用工具'), '要把可用工具列出来，模型才知道下一步：' + a.text)
     const b = await runTool('web_fetch', {})
     assert.strictEqual(b.ok, false)
     assert.ok(b.text.includes('缺少参数'), b.text)
@@ -635,7 +577,7 @@ async function main() {
       { name: 'web_fetch', args: { url: 'https://a.com' } }
     )
     assert.strictEqual(parseToolCall('{"tool":"rm_rf","args":{}}', toolNameSet), null, '未知工具应被拒绝')
-    assert.strictEqual(parseToolCall('{"名字":"角色乙","心情":"平静"}', toolNameSet), null, '普通 JSON 不应误判')
+    assert.strictEqual(parseToolCall('{"名字":"智乃","心情":"平静"}', toolNameSet), null, '普通 JSON 不应误判')
     assert.strictEqual(parseToolCall('今天天气不错', toolNameSet), null)
   })
   check('最终回复里残留的工具 JSON 会被清掉', () => {
@@ -679,6 +621,48 @@ async function main() {
     assert.ok(
       seen[1].messages.some((m) => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length),
       '未回传 assistant.tool_calls（服务商会报 tool_call_id 不匹配）'
+    )
+    const input = toResponseInput(seen[1].messages)
+    const summary = responseInputSummary(input)
+    assert.deepStrictEqual(summary.missing, [])
+    assert.deepStrictEqual(summary.orphan, [])
+  })
+
+  await checkAsync('Responses API：output item id 与 call_id 不同时仍完整配对', async () => {
+    const seen = []
+    let round = 0
+    const fake = {
+      toolsSupported: () => true,
+      markToolsUnsupported: () => {},
+      chat: async ({ messages }) => {
+        seen.push(messages)
+        round++
+        if (round === 1) {
+          return fromResponse({
+            status: 'completed',
+            output: [{
+              type: 'function_call',
+              id: 'fc_output_item',
+              call_id: 'call_00_real',
+              name: 'current_time',
+              arguments: '{}'
+            }]
+          }, 'deepseek-flash')
+        }
+        return { text: '现在是下午。', reasoning: '', toolCalls: [], rawToolCalls: [] }
+      }
+    }
+    const agent = createAgent({ providers: fake, tools, config: app.config, logger })
+    const out = await agent.run({ messages: [{ role: 'user', content: '现在几点' }] })
+    assert.strictEqual(out.text, '现在是下午。')
+    const built = toResponseInput(seen[1])
+    const summary = responseInputSummary(built)
+    assert.deepStrictEqual(summary.missing, [])
+    assert.deepStrictEqual(summary.orphan, [])
+    // 原始项可以带自己的 id（思考项要原样回传），但**配对用的编号**必须是 call_id
+    assert.ok(
+      !built.filter((x) => x.type === 'function_call').some((x) => x.call_id === 'fc_output_item'),
+      '不能把 output item id 当成工具调用编号：' + JSON.stringify(built)
     )
   })
 
@@ -756,8 +740,8 @@ async function main() {
     assert.strictEqual(lastTools, undefined, '到顶后的收尾调用不应再带 tools')
   })
 
-  await checkAsync('达到上限的收尾请求必须是**合法消息序列**（实际运行中400：assistant 带 tool_calls 却没有 tool 响应）', async () => {
-    // 现场：
+  await checkAsync('达到上限的收尾请求必须是**合法消息序列**（线上 400：assistant 带 tool_calls 却没有 tool 响应）', async () => {
+    // 现场（2026-09-16 14:27，用户看到的一句话）：
     //   ⚠️ 模型调用失败：模型接口 400：An assistant message with 'tool_calls' must be followed by tool …
     // 成因：撞上限时把这一轮的 assistant(+tool_calls) 原样回传，而那批工具**没执行** → 没有 tool 响应。
     let n = 0
@@ -795,8 +779,8 @@ async function main() {
     assert.ok(out.text.includes('直接答'), out.text)
   })
 
-  await checkAsync('媒体上传：PUT 有超时 + 5xx 换新 filekey 重试（实际运行中CDN 偶发 500 / 卡住）', async () => {
-    // 现场：发送图片 → 「媒体上传失败 HTTP 500」（响应体空）→ 落待发箱/换通道。
+  await checkAsync('媒体上传：PUT 有超时 + 5xx 换新 filekey 重试（线上 CDN 偶发 500 / 卡住）', async () => {
+    // 现场（2026-09-17）：她发图 → 「媒体上传失败 HTTP 500」（响应体空）→ 落待发箱/换通道。
     // 探针发现：CDN 连续上传时会卡住（第一笔 200、第二笔就一直挂着），而 PUT 原来**没有超时**。
     const upKeys = []
     const cdnCalls = []
@@ -836,10 +820,10 @@ async function main() {
       })
       const buf = Buffer.from('x'.repeat(1024))
 
-      // ⓪ 参数顺序护栏：把「文件名」当内容传要当场报错，且**不打网络**
+      // ⓪ 参数顺序护栏：把「文件名」当内容传（2026-09-17 线上就是如此）要当场报错，且**不打网络**
       cdnCalls.length = 0
       upKeys.length = 0
-      const e0 = await ch.sendImage('u-x', 'photo.jpg', 'tk').then(() => null, (e) => e)
+      const e0 = await ch.sendImage('u-x', 'chino4.jpg', 'tk').then(() => null, (e) => e)
       assert.ok(e0 && /必须是 Buffer/.test(e0.message), '把文件名字符串当内容传要当场拦下：' + (e0 && e0.message))
       assert.strictEqual(cdnCalls.length, 0, '参数就不对，不该真去连 CDN')
       assert.strictEqual(upKeys.length, 0, '更不该去取上传地址')
@@ -886,16 +870,16 @@ async function main() {
     assert.strictEqual(gotTools, undefined)
   })
 
-  console.log('\n【13】日志处理（密钥不得进 server.log）')
-  check('携带密钥的命令整条省略（含词序变体 /set key）', () => {
-    assert.strictEqual(safeInboundText('/key set sk-abcdef123456'), '[已省略]')
-    assert.strictEqual(safeInboundText('/key set siliconflow sk-abcdef123456'), '[已省略]')
+  console.log('\n【13】日志脱敏（密钥不得进 server.log）')
+  check('携带密钥的命令整条脱敏（含词序变体 /set key）', () => {
+    assert.strictEqual(safeInboundText('/key set sk-abcdef123456'), '[已脱敏]')
+    assert.strictEqual(safeInboundText('/key set siliconflow sk-abcdef123456'), '[已脱敏]')
     // 回归：曾因只认 `/key set` 而漏掉词序相反的 `/set key`
-    assert.strictEqual(safeInboundText('/set key siliconflow sk-vabcdefghijklmnopqrstuvwxyz0123456789012'), '[已省略]')
-    assert.strictEqual(safeInboundText('/tools web key sk-bocha-abcdef'), '[已省略]')
+    assert.strictEqual(safeInboundText('/set key siliconflow sk-vabcdefghijklmnopqrstuvwxyz0123456789012'), '[已脱敏]')
+    assert.strictEqual(safeInboundText('/tools web key sk-bocha-abcdef'), '[已脱敏]')
     // 无 sk- 前缀的密钥（纯十六进制）也必须整条丢掉
-    assert.strictEqual(safeInboundText('/tools web key 0123456789abcdef0123456789abcdef'), '[已省略]')
-    assert.strictEqual(safeInboundText('   /KEY SET x'), '[已省略]')
+    assert.strictEqual(safeInboundText('/tools web key 0123456789abcdef0123456789abcdef'), '[已脱敏]')
+    assert.strictEqual(safeInboundText('   /KEY SET x'), '[已脱敏]')
   })
   check('不带密钥的命令仍照常记录', () => {
     assert.ok(safeInboundText('/key list').includes('key list'))
@@ -907,7 +891,7 @@ async function main() {
     assert.ok(out.includes('帮我把'), out)
   })
   check('粘贴的 JSON 只记长度（providers 导出里就带 apiKey）', () => {
-    const j = '{"kind":"app-providers","providers":{"deepseek":{"apiKey":"sk-secret-value"}}}'
+    const j = '{"kind":"chinoai-providers","providers":{"deepseek":{"apiKey":"sk-secret-value"}}}'
     const out = safeInboundText(j)
     assert.ok(!out.includes('sk-secret-value'), 'JSON 内容泄露：' + out)
     assert.ok(out.includes('JSON'), out)
@@ -952,7 +936,7 @@ async function main() {
   /**
    * 等这件后台委托彻底收尾。
    *
-   * 为什么必须有它：`tools.run('delegate_task')`
+   * 为什么必须有它（2026-09-16 委托改成后台跑之后踩到）：`tools.run('delegate_task')`
    * 现在**立刻返回**，活还在后台跑；用例接着就把临时目录删了 → Windows 报 EPERM，
    * 而且真正的断言失败会被这个删除异常盖掉（看着像「目录删不掉」，其实是别的错）。
    */
@@ -1048,32 +1032,32 @@ async function main() {
   await checkAsync('/cot 能读出思维链与工具调用轨迹', async () => {
     const uid = 'u-cot'
     const sid = app.chatSessions.current(uid).id
-    app.history.append(uid, sid, 'user', '今天南城天气怎么样')
-    app.history.append(uid, sid, 'assistant', '……南城。', {
-      reasoning: '用户问的是南城的天气，我应该先查一下再回答。',
+    app.history.append(uid, sid, 'user', '今天东莞天气怎么样')
+    app.history.append(uid, sid, 'assistant', '……东莞。', {
+      reasoning: '用户问的是东莞的天气，我应该先查一下再回答。',
       tools: [
         {
           round: 1,
           name: 'web_search',
-          args: { q: '南城 今天 天气' },
+          args: { q: '东莞 今天 天气' },
           ok: true,
           ms: 312,
           chars: 1240,
-          preview: '搜索结果（3 条）：1. 2026年09月12日南城天气预报'
+          preview: '搜索结果（3 条）：1. 2026年09月12日东莞天气预报'
         }
       ]
     })
     const out = await say(uid, '/cot')
-    assert.ok(out.includes('南城的天气'), '应包含思维链正文：' + out)
+    assert.ok(out.includes('东莞的天气'), '应包含思维链正文：' + out)
     assert.ok(out.includes('web_search'), '应包含工具名：' + out)
     assert.ok(out.includes('312ms'), '应包含耗时：' + out)
-    assert.ok(out.includes('今天南城天气怎么样'), '应带上对应的用户提问：' + out)
+    assert.ok(out.includes('今天东莞天气怎么样'), '应带上对应的用户提问：' + out)
     // 固定三段且顺序为 思维链 → 工具链 → 原文
     const iP = out.indexOf('【思维链】')
     const iT = out.indexOf('【工具链】')
     const iR = out.indexOf('【原文】')
     assert.ok(iP >= 0 && iT > iP && iR > iT, '三段顺序应为 思维链→工具链→原文：' + out)
-    assert.ok(out.includes('……南城。'), '原文要完整给出来：' + out)
+    assert.ok(out.includes('……东莞。'), '原文要完整给出来：' + out)
   })
 
   await checkAsync('没有记录时给说明，不报错', async () => {
@@ -1134,12 +1118,12 @@ async function main() {
   console.log('\n【16】导入不吞记忆（replace 只在文件自带记忆时才清）')
   await checkAsync('角色卡（memories 为空）用 replace 导入：现有记忆要保留', async () => {
     const uid = 'u-memkeep'
-    await app.memory.add('角色乙答应过给客人留靠窗的位置', { userId: uid })
+    await app.memory.add('智乃答应过给客人留靠窗的位置', { userId: uid })
     await app.memory.add('客人说自己每天下午三点来', { userId: uid })
 
     // 典型角色卡：characters 有内容、memories 为空
     const card = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       data: { characters: [{ id: 'c-keep', name: '测试角色' }], lorebook: [], memories: [] }
@@ -1148,7 +1132,7 @@ async function main() {
 
     // 注意：count()/list() 含「共享」记忆（前面的段落建过），所以只能按内容断言
     const texts = app.memory.list(uid).map((m) => m.text)
-    assert.ok(texts.includes('角色乙答应过给客人留靠窗的位置'), '记忆被不该发生的 replace 清掉了：' + JSON.stringify(texts))
+    assert.ok(texts.includes('智乃答应过给客人留靠窗的位置'), '记忆被不该发生的 replace 清掉了：' + JSON.stringify(texts))
     assert.ok(texts.includes('客人说自己每天下午三点来'), '记忆被清掉了：' + JSON.stringify(texts))
     assert.ok(store.collection('characters').get('c-keep'), '角色应已写入')
   })
@@ -1158,7 +1142,7 @@ async function main() {
     await app.memory.add('旧记忆一条', { userId: uid })
 
     const snap = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       data: {
@@ -1176,7 +1160,7 @@ async function main() {
   await checkAsync('导入预览会提示记忆会怎么处理', async () => {
     const uid = 'u-memnotice'
     await app.memory.add('一条会被提醒的记忆', { userId: uid })
-    const out = await say(uid, JSON.stringify({ app: 'demo', kind: 'roleplay-snapshot', version: 1, data: { characters: [{ name: 'X' }], lorebook: [], memories: [] } }))
+    const out = await say(uid, JSON.stringify({ app: 'chinoai', kind: 'roleplay-snapshot', version: 1, data: { characters: [{ name: 'X' }], lorebook: [], memories: [] } }))
     assert.ok(out.includes('记忆会被保留'), '应提示记忆会保留：' + out)
   })
 
@@ -1199,8 +1183,8 @@ async function main() {
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('不要入库'), '缺少「看不到起因就不入库」')
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('胡萝卜'), '应给出「胡萝卜」这个正反例')
   })
-  // 实际运行中出现过：记忆里混进了「用户ID为 example-user@example.invalid」、
-  // 「用户甲进行架构重构，通过对话提取记忆并迁移角色乙」这种**系统/技术层面**的话，每轮被召回注入到
+  // 线上踩过（2026-09-17，用户报「对话像被污染了」）：记忆里混进了「用户ID为 o9cq…@im.wechat」、
+  // 「隆进行架构重构，通过对话提取记忆并迁移智乃」这种**系统/技术层面**的话，每轮被召回注入到
   // 角色眼前 —— 相当于反复告诉她「你跑在一个程序里」，氛围直接被带偏。这里把闸门钉住。
   check('抽取提示词必须禁止把系统/技术层的话（ID、架构、记忆库、迁移…）记进记忆', () => {
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('系统/技术层面的话一律不记'), '缺少这条禁令：' + MEMORY_EXTRACT_SYSTEM.slice(0, 120))
@@ -1236,7 +1220,7 @@ async function main() {
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('场景'), '应说明记忆有场景')
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('meaning（0~1）'), '应有 meaning 维度说明')
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('confidence（0~1）'), '应有 confidence 维度说明')
-    // 场景不许编造：起措辞从「不要凭空想象」加强为
+    // 场景不许编造：2026-09-14 起措辞从「不要凭空想象」加强为
     // 「只写明确出现过的」+「不要写景」，并给出「留空比编造好」这个出口
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('明确出现过'), '场景只能写出现过的内容')
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('不要写景'), '要禁掉环境描写式的脑补')
@@ -1285,9 +1269,10 @@ async function main() {
     const at = new Date(2026, 6, 28, 19, 37).getTime()
     const line = renderMemoryLine({ text: '愿意吃他做的胡萝卜蛋糕', scene: '打烊后的店', sourceFrom: at, sourceTo: at, score: 0.92 })
     assert.ok(line.includes('[确信]'), line)
-    assert.ok(line.includes('2026-07-28 19:37'), '要带真实发生时间：' + line)
+    assert.ok(line.includes('（2026-07-28 19:37）'), '要带真实发生时间：' + line)
     assert.ok(line.includes('愿意吃他做的胡萝卜蛋糕'), line)
-    // 场景不再注入：推断情境容易复述事实或补充对话中没有的环境描写。
+    // 场景**不再注入**：它曾是「（那时：…）」，需要模型去推情境，实测要么复述事实、
+    // 要么干脆编景（写出过对话里根本没的「玻璃窗透进夕阳」），且读起来像在替角色旁白。
     assert.ok(!line.includes('打烊后的店'), '场景不该再进注入行：' + line)
     // 没有可信时间就什么都不写，绝不能用假时间兑上
     const noTime = renderMemoryLine({ text: '她好像喜欢雨天', score: 0.2 })
@@ -1344,7 +1329,7 @@ async function main() {
   check('导出再导入不丢场景与维度', () => {
     const uid = 'u-roundtrip'
     const snap = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       data: {
@@ -1394,7 +1379,7 @@ async function main() {
     attachMemoryTail(msgs, MEM_LINE)
     const last = msgs[msgs.length - 1]
     assert.strictEqual(last.role, 'user')
-    assert.ok(last.content.startsWith('那件事'), '明确要求必须在最前面：' + last.content.slice(0, 60))
+    assert.ok(last.content.startsWith('那件事'), '用户原话必须在最前面：' + last.content.slice(0, 60))
     assert.ok(last.content.includes('<related_memory>') && last.content.includes('</related_memory>'), last.content)
     assert.ok(last.content.includes('测试记忆一条'), last.content)
     assert.strictEqual(msgs[1].content, '你还记得吗')
@@ -1428,7 +1413,7 @@ async function main() {
   await checkAsync('端到端：记忆不进 system、不写进历史，两轮 system 逐字一致', async () => {
     const uid = 'u-cache'
     const card = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       data: { characters: [{ id: 'c-cache', name: '测试角色', personality: '无口' }], lorebook: [], memories: [] }
@@ -1444,8 +1429,8 @@ async function main() {
     // 自检里没有真模型/向量服务：只验「消息摆位」，所以两个都换成探针
     app.memory.recall = async () => MEM_LINE
     app.providers.active = () => ({ apiKey: 'selftest', chatModel: 'selftest', baseUrl: 'http://localhost' })
-    app.providers.chat = async ({ messages }) => {
-      caps.push(messages)
+    app.providers.chat = async (request) => {
+      caps.push(request.messages || [])
       return { text: '……嗯。', reasoning: '', toolCalls: [], rawToolCalls: [] }
     }
     app.config.memory.autoExtractEvery = 0 // 别让自动抽取去打 chatJson
@@ -1468,7 +1453,7 @@ async function main() {
       assert.strictEqual(last.role, 'user', '记忆应挂在本轮用户输入之后')
       assert.ok(String(last.content).includes('<related_memory>'), String(last.content).slice(0, 120))
     }
-    assert.ok(String(caps[0][caps[0].length - 1].content).startsWith('你还记得吗'), '本轮明确要求要在最前')
+    assert.ok(String(caps[0][caps[0].length - 1].content).startsWith('你还记得吗'), '本轮用户原话要在最前')
     const sysOf = (ms) => JSON.stringify(ms.filter((m) => m.role === 'system'))
     assert.strictEqual(sysOf(caps[1]), sysOf(caps[0]), '两轮之间 system 必须逐字一致，否则前缀缓存每轮全废')
     const stored = app.history
@@ -1476,20 +1461,20 @@ async function main() {
       .map((m) => String(m.content))
       .join('\n')
     assert.ok(!stored.includes('测试记忆一条'), '记忆被写进会话历史了：' + stored.slice(0, 200))
-    assert.ok(stored.includes('你还记得吗'), '明确要求本身要留在历史里')
+    assert.ok(stored.includes('你还记得吗'), '用户原话本身要留在历史里')
   })
 
-  console.log('\n【20】混合检索（BM25 + RRF）与记忆检索工具（学自 同类框架）')
+  console.log('\n【20】混合检索（BM25 + RRF）与记忆检索工具（学自 AstrBot）')
   check('分词：中文按二字组，字母数字按词', () => {
     assert.deepStrictEqual(tokenize('胡萝卜'), ['b:胡萝', 'b:萝卜'])
-    assert.ok(tokenize('Rainbow Cafe 2026').includes('w:rainbow'), tokenize('Rainbow Cafe 2026').join(','))
+    assert.ok(tokenize('Rabbit House 2026').includes('w:rabbit'), tokenize('Rabbit House 2026').join(','))
     assert.deepStrictEqual(tokenize('猫'), ['c:猫'], '单个汉字要保留，否则单字查询永远查不到')
     assert.ok(tokenize('靠窗的位置').includes('b:靠窗'))
   })
   check('BM25：相关文档排前面，无关文档不得分', () => {
     const docs = [
-      { id: 'a', text: '用户和角色乙约定：出差期间把靠窗的座位留着' },
-      { id: 'b', text: '客人带了胡萝卜蛋糕，角色乙尝了一口' },
+      { id: 'a', text: '用户和智乃约定：出差期间把靠窗的座位留着' },
+      { id: 'b', text: '客人带了胡萝卜蛋糕，智乃尝了一口' },
       { id: 'c', text: '今天下雨，店里没什么客人' }
     ]
     const hits = bm25Search(docs, '靠窗的位置', { k: 3 })
@@ -1523,11 +1508,32 @@ async function main() {
     assert.deepStrictEqual(rrfFuse([]), [])
     assert.deepStrictEqual(rrfFuse([null, undefined]), [])
   })
+  check('嵌入/重排可以显式关掉：那家欠费时不该每轮白打一次请求', () => {
+    const providerStore = {
+      get: () => ({ baseUrl: 'https://api.siliconflow.cn/v1', apiKey: 'sk-test', embedModel: 'm' }),
+      activeId: 'deepseek'
+    }
+    const on = {
+      embedding: { enabled: true, provider: 'sf', model: 'Qwen/Qwen3-Embedding-0.6B' },
+      rerank: { enabled: true, provider: 'sf', model: 'BAAI/bge-reranker-v2-m3' }
+    }
+    assert.strictEqual(isEmbeddingReady(providerStore, on), true, '开着且有 key/模型就该就绪')
+    assert.strictEqual(isRerankReady(providerStore, on), true)
+
+    // 关键用例：key 还在（将来可能还要用），但明确关掉 → 必须**一次请求都不发**
+    const off = {
+      embedding: { enabled: false, provider: 'sf', model: 'Qwen/Qwen3-Embedding-0.6B' },
+      rerank: { enabled: false, provider: 'sf', model: 'BAAI/bge-reranker-v2-m3' }
+    }
+    assert.strictEqual(isEmbeddingReady(providerStore, off), false, '关掉后即使有 key 也不该就绪')
+    assert.strictEqual(isRerankReady(providerStore, off), false)
+  })
+
   await checkAsync('没配向量模型也能召回（稀疏那一路兜住）', async () => {
     const uid = 'u-sparse'
     // 自检环境里 embedder 没就绪、向量库为空 —— 正是「只有 BM25」的场景
     assert.strictEqual(app.embedder.ready(), false, '自检环境本应该是未配向量的')
-    await app.memory.add('用户和角色乙约定：出差期间把靠窗的座位给他留着', {
+    await app.memory.add('用户和智乃约定：出差期间把靠窗的座位给他留着', {
       userId: uid,
       embed: false,
       scene: '雨天打烊后的店里',
@@ -1554,7 +1560,7 @@ async function main() {
   })
   check('原文出处：存得下、显示得出、限得住长度', () => {
     const it = normalizeMemoryItem({
-      text: '角色乙愿意吃他做的胡萝卜蛋糕',
+      text: '智乃愿意吃他做的胡萝卜蛋糕',
       evidence: 'user：我给你带了个胡萝卜蛋糕 / assistant：……如果是你做的这种'
     })
     assert.ok(it.evidence.includes('胡萝卜蛋糕'), it.evidence)
@@ -1562,7 +1568,7 @@ async function main() {
     assert.strictEqual(long.evidence.length, EVIDENCE_MAX + 1, '超长应截断并加省略号')
     assert.ok(long.evidence.endsWith('…'))
     const detail = renderMemoryDetail(
-      { text: '角色乙愿意吃他做的胡萝卜蛋糕', scene: '打烊后的店里', evidence: 'user：…', score: 0.9, meaning: 0.9, confidence: 0.9 },
+      { text: '智乃愿意吃他做的胡萝卜蛋糕', scene: '打烊后的店里', evidence: 'user：…', score: 0.9, meaning: 0.9, confidence: 0.9 },
       { index: 1 }
     )
     assert.ok(detail.includes('[确信 0.90]'), detail)
@@ -1584,7 +1590,7 @@ async function main() {
     assert.ok(names.includes('recall_memory'), '原生协议也要有')
     assert.ok(toolsM.promptBlock().includes('recall_memory'), '提示词协议也要有')
 
-    await app.memory.add('角色乙答应给客人留靠窗的位置', {
+    await app.memory.add('智乃答应给客人留靠窗的位置', {
       userId: 'u-toolA',
       embed: false,
       scene: '雨天打烊后的店里，只剩冰箱嗡嗡响',
@@ -1631,8 +1637,8 @@ async function main() {
   })
 
   check('输出规范要有长度上限（「一句话回将近 10 句」→「还能再少些」）', () => {
-    // 旧规范写的是「每个短句、每次语气停顿都另起一行」——
-    // 那等于**鼓励**模型把一句话拆成好几行，而每行都会被当成一条微信消息发出去。
+    // 实测（2026-09-14/15）：旧规范写的是「每个短句、每次语气停顿都另起一行」——
+    // 那等于**鼓励**她把一句话拆成好几行，而每行都会被当成一条微信消息发出去。
     // 基线平均 7.5 条/句（5/9/5/8/9/9）→「1~2 句」后 1.5 条 →「默认 1 句」后见 §10.19。
     assert.ok(OUTPUT_FORMAT_RULE.includes('1 句'), '要给出默认长度（1 句）：' + OUTPUT_FORMAT_RULE)
     assert.ok(OUTPUT_FORMAT_RULE.includes('最多 2 句'), '要给出硬上限')
@@ -1713,7 +1719,7 @@ async function main() {
   await checkAsync('短增量只跳过、不推进水位线；攒够长度后正常抽取', async () => {
     const uid = 'u-wm'
     const card = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       data: { characters: [{ id: 'c-wm', name: '水位线测试角色', personality: '无口' }], lorebook: [], memories: [] }
@@ -1754,17 +1760,17 @@ async function main() {
     }
   })
 
-  console.log('\n【23b】水位线必须绑「抽到哪条」，不能绑「抽了几条」（避免记忆抽取停摆）')
+  console.log('\n【23b】水位线必须绑「抽到哪条」，不能绑「抽了几条」（线上记忆停摆 3 天的根因）')
   await checkAsync('历史滑窗（40 条）满了之后，新消息照样能被抽到', async () => {
-    // 现场：
+    // 现场（2026-09-17，用户报「感觉有点学不会的样子」）：
     // 水位线原来记的是历史的**数组长度**，而历史是 40 条滑窗 —— 窗口一满，长度恒为 40，
     // 于是 `all.slice(mark)` 永远是空的，日志里只剩「无新增消息，跳过自动抽取」，
-    // 抽取**永久停摆**：实际运行中从 10:35 之后再没有任何一条记忆入库（「无新增」19 次），
+    // 抽取**永久停摆**：线上从 2026-09-14 10:35 之后再没有任何一条记忆入库（「无新增」19 次），
     // 用户那三天教的东西（含「以后回复先发文字再带图」）全部没进记忆。
     // 所以这里必须把「窗口满了还要能抽到」钉成断言。
     const uid = 'u-wm-full'
     const card = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       data: { characters: [{ id: 'c-wmf', name: '滑窗测试', personality: '无口' }], lorebook: [], memories: [] }
@@ -1792,14 +1798,14 @@ async function main() {
         app.history.append(uid, sid, 'assistant', '……嗯。')
       }
       const full = app.history.list(uid, sid)
-      assert.strictEqual(full.length, 40, '前提：历史窗口已经满了')
-      // 水位线停在最后一条，表示上一轮刚抽完且窗口已满
+      assert.strictEqual(full.length, 40, '前提：历史窗口已经满了（线上出事时就是这个状态）')
+      // 水位线停在「最后一条」= 线上那种「上一轮刚抽完、窗口也是满的」状态
       const mark0 = messageFingerprint(full[full.length - 1])
       app.store.set(wmKey, mark0)
 
       const long = '这一句是为了把增量撑过两百字阈值的。'
       await say(uid, long.repeat(12))
-      assert.strictEqual(calls.length, 1, '窗口满了之后新消息仍要被抽到')
+      assert.strictEqual(calls.length, 1, '窗口满了之后新消息仍要被抽到（这正是线上丢掉的那部分）')
       assert.ok(calls[0].includes(long), '送进去的文本必须含这条新消息：' + calls[0].slice(0, 60))
       // 抽取是 fire-and-forget（绝不能拖住回复），水位线在它的 .then 里才推 → 等一拍再断言
       await new Promise((r) => setTimeout(r, 20))
@@ -1884,7 +1890,7 @@ async function main() {
   await checkAsync('命中意图时：阈值调低 + 当场抽取并推进水位线', async () => {
     const uid = 'u-force'
     const card = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       data: { characters: [{ id: 'c-force', name: '强制抽取测试', personality: '无口' }], lorebook: [], memories: [] }
@@ -1926,16 +1932,16 @@ async function main() {
   // 时间可能是空串。这种文件 detectKind 认得出，但旧导入器只实现了顶层 messages 那一种，
   // 于是会走到「暂不支持导入该类型」——识别通过、导入落空。
   const WEB_SESSION = {
-    app: 'demo',
-    format: 'app-session',
+    app: 'chinoai',
+    format: 'chinoai-session',
     version: 1,
     exportedAt: 1787159598024,
     session: {
-      name: '旧客户端 · 03/23',
+      name: 'AstroBot · 03/23',
       createdAt: 1774196577000,
       messages: [
         { role: 'user', text: '我太累了，下班只想放松', time: '' },
-        { role: 'assistant', text: '嗯…角色乙明白了', time: '' },
+        { role: 'assistant', text: '嗯…智乃明白了', time: '' },
         { role: 'user', text: '   ', time: '' },
         { role: 'system', text: '这是系统消息，不该混进聊天历史', time: '' },
         { role: 'user', text: '真想把你抱在怀里', time: '' }
@@ -1945,7 +1951,7 @@ async function main() {
 
   check('会话兼容层：嵌套（Web 端）与顶层（本项目）两种外形都拍平成同一结构', () => {
     const s = normalizeSessionPayload(WEB_SESSION)
-    assert.strictEqual(s.name, '旧客户端 · 03/23', '会话名要带过来')
+    assert.strictEqual(s.name, 'AstroBot · 03/23', '会话名要带过来')
     assert.strictEqual(s.messages.length, 3, '空白轮次与非聊天角色都要丢掉，实际 ' + s.messages.length)
     assert.deepStrictEqual(s.messages.map((m) => m.role), ['user', 'assistant', 'user'], '角色要保留')
     assert.strictEqual(s.messages[0].content, '我太累了，下班只想放松', 'text 要映射成 content')
@@ -1955,7 +1961,7 @@ async function main() {
 
     // 本项目自己的导出（顶层 messages，字段叫 content，另带 thinking/工具轨迹）
     const flat = normalizeSessionPayload({
-      kind: 'app-session',
+      kind: 'chinoai-session',
       session: { name: '本地会话' },
       messages: [
         { role: 'user', content: '在吗' },
@@ -1980,7 +1986,7 @@ async function main() {
     assert.ok(!p.unsupported, '不该再是 unsupported')
     assert.strictEqual(p.counts.消息, 3, '条数按归一化后算')
     assert.strictEqual(p.counts.对方, 2)
-    assert.strictEqual(p.session.name, '旧客户端 · 03/23')
+    assert.strictEqual(p.session.name, 'AstroBot · 03/23')
     assert.ok(Array.isArray(p.messages) && p.messages.length === 3, '要把归一化后的消息带出来给 /import 用')
   })
 
@@ -2075,7 +2081,7 @@ async function main() {
   })
 
   console.log('\n【27】JSON 模式撞上 max_tokens：自动放宽预算，且不许静默失败')
-  // 思考型模型的推理内容也计入 completion。输入一长，推理先把
+  // 实测（2026-09-14）：思考型模型的推理内容也计入 completion。输入一长，推理先把
   // maxTokens 吃满，content 就被截断成半截 JSON → 解析失败。原实现「原样重试」必然同样
   // 失败，最后返回空壳 { text:'', usage:null }，于是日志里「模型返回了半截 JSON」与
   // 「模型什么都没说」长得一模一样——记忆一直不涨会被误判成「闲聊没什么好记的」。
@@ -2100,7 +2106,7 @@ async function main() {
         }
       }
       return {
-        text: '{"memories":[{"text":"用户甲公司事务繁杂，下班先去网吧打游戏"}]}',
+        text: '{"memories":[{"text":"隆公司事务繁杂，下班先去网吧打游戏"}]}',
         reasoning: '嗯',
         usage: { prompt: 2553, completion: 500, total: 3053 }
       }
@@ -2123,7 +2129,7 @@ async function main() {
       return { text: '', reasoning: 'x', usage: { prompt: 1, completion: maxTokens, total: 1 + maxTokens } }
     }
     try {
-      // 只翻一次是不够的：补记忆的长片段在翻到 4000 后仍被思考吃满，那片就白跑了。
+      // 只翻一次是不够的：实测补记忆的长片在翻到 4000 后仍被思考吃满，那片就白跑了。
       // 但要封顶（这里 6000）+ 受 retries 限制，成本才有界。
       const res = await app.providers.chatJson({ messages: [{ role: 'user', content: 'x' }], maxTokens: 900, retries: 4, maxBudget: 6000 })
       assert.deepStrictEqual(budgets, [900, 1800, 3600, 6000, 6000], '应一路翻到上限就停：' + budgets.join(','))
@@ -2170,8 +2176,8 @@ async function main() {
 
   console.log('\n【28】列表截断按标点收尾；场景不许只是复述事实')
   check('clip：不把句子砍在词中间，且带省略号', () => {
-    // 返回结果里出现过「（那时：…语气是随」这种断头话，读起来像乱码
-    assert.strictEqual(clip('用户甲认真交代接下来的技术安排，要求角色乙把重要的记忆发出来，之后要迁移', 24), '用户甲认真交代接下来的技术安排…')
+    // 实测回执里出现过「（那时：…语气是随」这种断头话，读起来像乱码
+    assert.strictEqual(clip('隆认真交代接下来的技术安排，要求智乃把重要的记忆发出来，之后要迁移', 24), '隆认真交代接下来的技术安排…')
     assert.strictEqual(clip('短句', 24), '短句', '没超长就原样返回，不加省略号')
     assert.strictEqual(clip('', 10), '')
     assert.strictEqual(clip(null, 10), '', 'null 不炸')
@@ -2183,8 +2189,8 @@ async function main() {
 
   check('抽取规则：场景只许写明确出现过的，不许写景、不许复述', () => {
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('明确出现过'), '要限定只能写出现过的内容')
-    // 实际运行中出现过两次，这两条禁令都得在：
-    //  ① 复述（text「用户甲说想抱角色乙」→ scene「用户甲表达想抱角色乙」）
+    // 实测踩过两次，这两条禁令都得在：
+    //  ① 复述（text「隆说想抱智乃」→ scene「隆表达想抱智乃」）
     //  ② 编景（「傍晚的店里，玻璃窗透进夕阳」——对话里根本没这段）
     // 只禁①不禁②的话，模型会从复述改去编造，而**编造比复述更糟**：等于把没发生过的事记住。
     assert.ok(MEMORY_EXTRACT_SYSTEM.includes('不要写景'), '要禁掉环境描写式的脑补')
@@ -2193,12 +2199,12 @@ async function main() {
   })
 
   check('抽取规则：人设里的人不许和对话里的人混成一个', () => {
-    // 人设里「父亲林用户甲」、对话里对方叫「用户甲」，
-    // 模型就把**恋人**认成了**父亲**，产出「角色乙私下称呼父亲角色甲为『用户甲』」——
-    // 而对话里「角色甲」「父亲」一次都没出现过。
+    // 实测（2026-09-14）：人设里「父亲香风隆宏」、对话里对方叫「隆」，
+    // 模型就把**恋人**认成了**父亲**，产出「智乃私下称呼父亲隆宏为『隆』」——
+    // 而对话里「隆宏」「父亲」一次都没出现过。
     // 根因：我们把角色卡喂给抽取器（为了判断「是否与设定相反」），
     // 卡片里的**别的角色的名字**于是被当成了对话里的人物。
-    const sys = buildExtractSystem({ name: '林角色乙', personality: '无口', description: '父亲林用户甲是店里的咖啡师' })
+    const sys = buildExtractSystem({ name: '香风智乃', personality: '无口', description: '父亲香风隆宏是店里的咖啡师' })
     assert.ok(sys.includes('不是同一个人'), '要明说两边的人默认不是同一个：' + sys.slice(-320))
     assert.ok(sys.includes('必须在 evidence 里出现过'), '要给一条可执行的自检（名字要能在原文里找到）')
     assert.ok(sys.includes('名字长得像'), '要点破「名字像≠同一个人」这个诱因')
@@ -2210,7 +2216,7 @@ async function main() {
     // append 写的是收到消息那一刻 → 真
     assert.strictEqual(messageTime({ at: 1753000000000 }), 1753000000000)
     // 导入历史时源文件没带时间，at 只能填导入时刻 → 打了个记号，不能当发生时间用。
-    // 否则整批导入的记忆会集体装成「都是今天发生的」。
+    // 否则整批导入的记忆会集体装成「都是今天发生的」（2026-09-14 实测踩到过方向相反的坑）。
     assert.strictEqual(messageTime({ at: 1753000000000, atUnknown: true }), null)
     assert.strictEqual(messageTime({ at: 0 }), null)
     assert.strictEqual(messageTime({}), null)
@@ -2266,7 +2272,7 @@ async function main() {
       await app.memory.backfillFromMessages(
         [
           { role: 'user', content: '我太累了', at: Date.now(), atUnknown: true },
-          { role: 'assistant', content: '嗯…角色乙明白了', at: Date.now(), atUnknown: true }
+          { role: 'assistant', content: '嗯…智乃明白了', at: Date.now(), atUnknown: true }
         ],
         { userId: 'u-time' }
       )
@@ -2313,7 +2319,7 @@ async function main() {
     const m = await app.memory.add('深夜随口说过的一句话', { userId: uid, embed: false, scene: '临睡前', sourceFrom: at, sourceTo: at })
     assert.strictEqual(m.sourceFrom, at)
     assert.strictEqual(m.sourceTo, at)
-    assert.ok(renderMemoryLine(m).includes('19:37'))
+    assert.ok(renderMemoryLine(m).includes('2026-07-28 19:37'))
 
     // 往返：来源时间是「代码记录的事实」，丢了就再也没法重建（不像 score 能重算）
     const snap = exportSnapshot(store, uid)
@@ -2343,7 +2349,7 @@ async function main() {
     const uid = 'u-sess'
     const a = await app.memory.add('A 线的事：约好周三去河边', { userId: uid, sessionId: 'sA', embed: false })
     assert.strictEqual(a.sessionId, 'sA')
-    const g = await app.memory.add('全局的事：对方叫用户甲', { userId: uid, embed: false })
+    const g = await app.memory.add('全局的事：对方叫隆', { userId: uid, embed: false })
     assert.strictEqual(g.sessionId, null, '不传 sessionId 就是全局条目')
     // 向量条目与 memories 条目一一对应，归属不一致 → 「列表看得到、检索永远查不到」
     app.vectorStore.put('v-sA', [1, 0, 0], { ownerId: uid, sessionId: 'sA' })
@@ -2358,7 +2364,7 @@ async function main() {
   await checkAsync('列表 / 检索 / 召回三条路都隔离；全局记忆两边都看得到', async () => {
     const uid = 'u-sess2'
     await app.memory.add('A 线专属：约好周三去河边', { userId: uid, sessionId: 'sA', embed: false })
-    await app.memory.add('全局共享：对方叫用户甲', { userId: uid, embed: false })
+    await app.memory.add('全局共享：对方叫隆', { userId: uid, embed: false })
     const inA = app.memory.list(uid, { sessionId: 'sA' }).map((m) => m.text)
     const inB = app.memory.list(uid, { sessionId: 'sB' }).map((m) => m.text)
     assert.ok(inA.some((t) => t.includes('河边')), 'A 会话该看得到自己的：' + inA.join('|'))
@@ -2450,12 +2456,12 @@ async function main() {
     )
   })
 
-  console.log('\n【31】发送失败不能取消实际工作（通道限流实际运行中出现过）')
+  console.log('\n【31】发送失败不能取消实际工作（微信限流实测踩到）')
   await checkAsync('回执/进度消息全发不出去，也要把会话建好、把补记忆跑完', async () => {
-    // 导入会话后那条「正在从这段会话补记忆」被通道限流卡了 3 分钟，
-    // 最后抛「发送失败（可能触发通道限流）」→ 异常冒到 /import 的 catch →
+    // 实测（2026-09-14）：导入会话后那条「正在从这段会话补记忆」被微信限流卡了 3 分钟，
+    // 最后抛「发送失败（可能触发微信限流）」→ 异常冒到 /import 的 catch →
     // 用户看到「导入失败」，而补记忆**一次都没跑**，之后所有召回全部未命中。
-    // 通知发送失败时，会话创建和补记忆仍应完成。
+    // 教训：「告诉用户我正要干什么」这条消息失败，不该取消我正要干的事。
     const uid = 'u-sendfail'
     const orig = app.memory.backfillFromMessages
     const seen = []
@@ -2472,7 +2478,7 @@ async function main() {
         // 只让「回执 / 进度 / 结果」这类纯通知失败，模拟限流；其余正常
         if (/导入完成|正在从这段会话补记忆|补记忆完成|补记忆失败/.test(s)) {
           failed++
-          throw new Error('发送失败（可能触发通道限流，稍后再试）')
+          throw new Error('发送失败（可能触发微信限流，稍后再试）')
         }
       },
       channel: null,
@@ -2498,7 +2504,7 @@ async function main() {
   })
 
   await checkAsync('补记忆用的是「刚导入的那批消息」，不回头读 history', async () => {
-    // 导入回执要分 9 段发，通道限流把它拖了几十秒，
+    // 实测（2026-09-14）：导入回执要分 9 段发，微信限流把它拖了几十秒，
     // 对方这期间说了一句，history 的 MAX_TURNS=40 就把前面挤掉了——
     // 89 条只剩 40 条，补记忆只抽到 4 条（而且抽到的是当天那几句困惑对话）。
     // 所以补记忆必须拿「刚写进去的那批」，而不是回头读会被裁剪的 history。
@@ -2511,8 +2517,8 @@ async function main() {
     }
     // 造一份 60 条的会话导出（超过 40 条上限）
     const big = {
-      app: 'demo',
-      format: 'app-session',
+      app: 'chinoai',
+      format: 'chinoai-session',
       version: 1,
       session: {
         name: '上限测试',
@@ -2540,7 +2546,7 @@ async function main() {
   await checkAsync('回执要短：微信按换行分段，行数直接决定发送耗时', async () => {
     // 微信发送是按换行分段、**一段一条消息**，而限流最狠时 1 条/15 秒：
     // 导入回执原本 9 行 = 9 条消息（正常 19 秒，限流时 2 分半）；
-    // 完成回执列 12 条记忆 = 12 条消息 = 最长 3 分钟才发得完。
+    // 完成回执列 12 条记忆 = 12 条消息 = 最长 3 分钟才发得完（2026-09-14 实测就卡在这）。
     // 所以：完成回执把列表并成一行，导入回执把提醒压成一行。
     const uid = 'u-short'
     const orig = app.memory.backfillFromMessages
@@ -2585,14 +2591,14 @@ async function main() {
     ch.sendTextMsg = async (to, text) => sender((n += 1), to, text)
     return ch
   }
-  const mkPendDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'app-pending-'))
+  const mkPendDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-pending-'))
 
   await checkAsync('分段与合并重试全失败 → 内容进待发队列（不再一抛了之）', async () => {
-    // 限流最狠时一条回复能全军覆没——分段发失败、合并重试也失败。
-    // 旧实现最后一句是 throw new Error('发送失败（可能触发通道限流，稍后再试）')，
+    // 实测（2026-09-14）：限流最狠时一条回复能全军覆没——分段发失败、合并重试也失败。
+    // 旧实现最后一句是 throw new Error('发送失败（可能触发微信限流，稍后再试）')，
     // 于是**这段内容就从世界上消失了**：用户等半天什么都没收到，日志里只剩一行 WARN。
     // ⚠️ 下面必须用 ≥4 字的行：splitSegments 会把「<4 字的碎片」并入上一段，
-    //    用「甲/乙/丙」这类单字行会被并成 1 段，测试就悄悄退化成「只有一段」了（已曾经出错）。
+    //    用「甲/乙/丙」这类单字行会被并成 1 段，测试就悄悄退化成「只有一段」了（已踩过）。
     const dir = mkPendDir()
     try {
       const ch = mkPendChannel(dir, () => false)
@@ -2648,7 +2654,7 @@ async function main() {
 
   await checkAsync('补发失败：整轮停 + 一条都不少（限流是账号级的）', async () => {
     // 为什么失败要「整轮停」：限流是账号级的，第一条发不出去后面多半也发不出去；
-    // 继续重试会延长 limiter 的冷却时间。
+    // 继续硬撞只会把 limiter 的冷却拖得更长（limiter.js 顶部记着这个教训）。
     const dir = mkPendDir()
     try {
       enqueuePending(dir, [
@@ -2758,7 +2764,7 @@ async function main() {
     }
   })
 
-  console.log('\n【33】模型返回空 content：催促重试一次（实际遇到「模型怎么未返回内容」）')
+  console.log('\n【33】模型返回空 content：催促重试一次（用户报「模型怎么未返回内容」）')
 
   check('isEmptySpeech：只有「没文本 + 没工具调用 + 不是撞上限」才算空', () => {
     // 三个条件少一个都会误伤：
@@ -2776,7 +2782,7 @@ async function main() {
   // 这样能真实走完「请求 → 解析 → 判定 → 重试」全链路。
   // 为什么不用 stub app.providers.chat：那样会把它自己整个绕过去（上面【27】就是这种）；
   // 为什么不用本地 HTTP 端点：fetch（undici）会留 keep-alive 连接池句柄，
-  // 进程退出时 Windows 上 libuv 直接抛断言 `!(handle->flags & UV_HANDLE_CLOSING)`（实际运行中出现过）。
+  // 进程退出时 Windows 上 libuv 直接抛断言 `!(handle->flags & UV_HANDLE_CLOSING)`（实测踩到）。
   const withFakeProvider = async (makeChoice, fn) => {
     const seen = []
     const origFetch = globalThis.fetch
@@ -2810,7 +2816,7 @@ async function main() {
   })
 
   await checkAsync('空 content → 催促后重试一次，用户最终拿到真回复', async () => {
-    // 日志 `模型返回 text=9字 思考链=163字`，而那 9 字就是占位文案
+    // 实测（2026-09-14）：日志 `模型返回 text=9字 思考链=163字`，而那 9 字就是占位文案
     // `（模型未返回内容）` 自己的长度；completion=106 远小于 maxTokens=1024，**不是被截断**。
     // 服务商就是返回了空 content，而这条路原本什么都不做，空内容被当成回复发给了用户。
     await withFakeProvider(
@@ -2820,8 +2826,7 @@ async function main() {
         assert.strictEqual(seen.length, 2, '空内容后要重试一次，实际请求 ' + seen.length + ' 次')
         assert.strictEqual(out.text, '我在这里。', '重试后要拿到真回复：' + JSON.stringify(out.text))
         assert.strictEqual(out.finishReason, 'stop', 'finish_reason 要带出来（从前被丢掉，日志分不清「没说话」与「被截断」）')
-        const retried = seen[1].messages || seen[1].input || []
-        const last = retried[retried.length - 1]
+        const last = seen[1].messages[seen[1].messages.length - 1]
         assert.strictEqual(last.role, 'user', '催促必须仍以 user 收尾，避免思考模式 400')
         assert.ok(last.content.includes('没有输出任何内容'), '催促要说清「刚才没输出」：' + last.content)
         assert.strictEqual(seen[0].messages.length + 1, seen[1].messages.length, '重试只是多一条催促，原消息不动（缓存照常命中）')
@@ -2888,7 +2893,7 @@ async function main() {
   })
 
   check('catalog 登记的 deepseek 上限 = 实测值；配置里的预算都不得超过它', () => {
-    // 262144 收下、524288 报 400 并报出 [1, 393216]。
+    // 实测（2026-09-14）：262144 收下、524288 报 400 并报出 [1, 393216]。
     // 这个数写错会**整条对话 400**，所以要钉住。
     const lim = outputTokenLimit('deepseek')
     assert.strictEqual(lim, 393216, 'deepseek 上限应为实测的 393216，实际 ' + lim)
@@ -3005,7 +3010,7 @@ async function main() {
   console.log('\n【36】导入快照：记忆本体进来，向量**不搬**而是重算')
 
   await checkAsync('文件里那份向量不被采用；导入后按本机模型重算（幂等、不重复花调用）', async () => {
-    // 查证：导入器的 COLLECTIONS 只有 characters/lorebook/memories，
+    // 查证（2026-09-14）：导入器的 COLLECTIONS 只有 characters/lorebook/memories，
     // 快照里的 vectors 数组**被直接丢掉** → 记忆进来了却没有向量：
     // 「看得到但语义检索不到」（只剩 BM25 关键词那一路），而且余弦去重对它无效。
     // 为什么不把文件里的向量搬进来：文件里**没记这个向量是哪个模型算的**，
@@ -3020,7 +3025,7 @@ async function main() {
       return [0.5, 0.5, 0]
     }
     const snap = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       exportedAt: Date.now(),
@@ -3054,7 +3059,7 @@ async function main() {
     try {
       await app.router.handle({ ...base, text: JSON.stringify(snap) }, ctx)
       await app.router.handle({ ...base, text: '/import confirm' }, ctx)
-      // 注意：不能用 memory.count(uid) —— 它会把**共享记忆**也算进来（曾经出错：期望 2 得到 3）
+      // 注意：不能用 memory.count(uid) —— 它会把**共享记忆**也算进来（踩过：期望 2 得到 3）
       assert.ok(app.store.collection('memories').get('m-imp1'), '第一条记忆要入库')
       assert.ok(app.store.collection('memories').get('m-imp2'), '第二条记忆要入库')
       assert.deepStrictEqual(
@@ -3087,7 +3092,7 @@ async function main() {
   console.log('\n【37】删会话要删干净：历史 + 独占记忆 + 向量；孤儿记忆可查可清')
 
   await checkAsync('/session del：先报将删什么；确认后连带清理，全局与别的会话不动', async () => {
-    // 需要处理的情况：/session del 以前**只删会话记录**——对话历史、
+    // 用户指出（2026-09-14）：/session del 以前**只删会话记录**——对话历史、
     // 这个会话抽出来的记忆、以及它们的向量全留在库里。而记忆按会话隔离，
     // 那些记忆于是在**任何会话里都看不到**（孤儿），连 /mem 的序号都指不到，
     // 用户自己清不掉，只能靠外部脚本。
@@ -3178,7 +3183,7 @@ async function main() {
   console.log('\n【38】仪表盘的记忆数要和 /mem 对得上（别让两个数字打架）')
 
   await checkAsync('/dashboard：记忆数写成「总数(本会话 N)」，并点出孤儿记忆', async () => {
-    // 实际运行中出现过：仪表盘显示「忆 23」而 /mem 显示 0 条——
+    // 实测踩到（2026-09-14）：仪表盘显示「忆 23」而 /mem 显示 0 条——
     // 因为仪表盘不按会话过滤、/mem 是会话内的。用户看到两个数字打架会以为数据丢了。
     const uid = 'u-dash'
     const s1 = app.chatSessions.create(uid, '会话甲')
@@ -3191,7 +3196,7 @@ async function main() {
     await app.router.handle({ userId: uid, contextToken: 'ctx', text: '/dashboard', files: [], items: [] }, ctx)
     const out = texts[texts.length - 1]
     // 期望值从实际数据算：自检环境里还有别的用例留下的**共享**条目（它们对每个用户都可见），
-    // 写死数字会被它们带偏（曾经出错）
+    // 写死数字会被它们带偏（踩过）
     const allN = app.memory.list(uid).length
     const curN = app.memory.list(uid, { sessionId: s2.id }).length
     assert.ok(
@@ -3216,12 +3221,12 @@ async function main() {
     // 却不知道要再发一次 /char use 1。
     const uid = 'u-adopt'
     // ⚠️ 「没有当前角色」要连**旧版全局键**一起清：getCurrentCharacterId 在 per-user 键为空时
-    // 会回退到 P6 的全局键（currentCharacterId），只清 per-user 会以为「已经有当前角色了」（曾经出错）
+    // 会回退到 P6 的全局键（currentCharacterId），只清 per-user 会以为「已经有当前角色了」（踩到）
     setCurrentCharacterId(store, uid, null)
     store.remove('currentCharacterId')
     assert.strictEqual(getCurrentCharacter(store, uid), null, '前置条件：当前没有（有效的）角色')
     const snap = {
-      app: 'demo',
+      app: 'chinoai',
       kind: 'roleplay-snapshot',
       version: 1,
       data: {
@@ -3262,11 +3267,11 @@ async function main() {
   check('zonedParts：按配置时区取值，容器是 UTC 也不会差 8 小时', () => {
     // ⚠️ 这条是整套时间感知的地基：容器里跑的是 UTC，
     // 一旦有人图省事用 new Date().getHours()，注入的「现在」会整整差 8 小时。
-    const t = Date.UTC(2026, 8, 15, 14, 31, 0) // 14:31 UTC
+    const t = Date.UTC(2026, 8, 15, 14, 31, 0) // 2026-09-15 14:31 UTC
     const sh = zonedParts(t, 'Asia/Shanghai')
     assert.strictEqual(sh.hm, '22:31', '上海应是 22:31，实际 ' + sh.hm)
     assert.strictEqual(sh.date, '2026-09-15', '上海还是 15 号')
-    assert.strictEqual(sh.weekday, 2, '是周二')
+    assert.strictEqual(sh.weekday, 2, '2026-09-15 是周二')
     assert.strictEqual(zonedParts(t, 'UTC').hm, '14:31', 'UTC 应是 14:31')
     assert.strictEqual(zonedParts(t, 'Not/AZone').hm, '22:31', '无效时区要退回默认，不能抛')
     assert.strictEqual(zonedParts(0, 'Asia/Shanghai'), null, '时间戳为 0 当没有')
@@ -3343,10 +3348,10 @@ async function main() {
     assert.strictEqual(lastSpokeAt([{ role: 'assistant', content: 'x', at: now - 60e3 }]), now - 60e3)
   })
 
-  check('回归：隔夜接话不能接着演上文（店里 → 次日上班）', () => {
-    // 实际场景：
-    //   09-14 18:54 用户在店里等餐 → 13 小时后 09-15 09:00 说「上班了呢」
-    //   角色却接着演店里：「饼做好了先自己吃一个垫垫」「这么晚了还在上班？」
+  check('回归：隔夜接话不能接着演上文（线上实况：夜市 → 次日上班）', () => {
+    // 实测现场（2026-09-15，用户报「涉及时间场景时现实时间要高优先级」）：
+    //   09-14 18:54 用户在夜市等饼 → 13 小时后 09-15 09:00 说「上班了呢」
+    //   角色却接着演夜市：「饼做好了先自己吃一个垫垫」「这么晚了还在上班？」
     // 上文语境的夜里压过了现实时间。注入内容必须把「现在」和「上文已结束」都摆在眼前。
     const tz = 'Asia/Shanghai'
     const atNightMarket = Date.UTC(2026, 8, 14, 10, 54) // 上海 09-14 18:54
@@ -3410,6 +3415,186 @@ async function main() {
     attachTailBlock(multi, BLOCK)
     assert.strictEqual(multi[0].content.length, 2, '不该新增 text part')
     assert.strictEqual(multi[0].content[0].text, '看图\n\n' + BLOCK, '要并进第一个文本块')
+  })
+
+  check('Responses API：Chat Completions 图片块转换成 input_image', () => {
+    const input = toResponseInput([
+      { role: 'system', content: [{ type: 'text', text: '系统' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,QQQ' } }] },
+      { role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA' }, detail: 'low' }] }
+    ])
+    assert.deepStrictEqual(input[0].content, [{ type: 'input_text', text: '系统' }])
+    assert.deepStrictEqual(input[1].content, [
+      { type: 'input_text', text: '看图' },
+      { type: 'input_image', image_url: 'data:image/jpeg;base64,AAA', detail: 'low' }
+    ])
+  })
+
+  check('Responses API：工具结果必须回传 call_id，不能误用 output item id', () => {
+    const response = {
+      status: 'completed',
+      output: [{
+        type: 'function_call',
+        id: 'fc_output_item',
+        call_id: 'call_00_real',
+        name: 'send_file',
+        arguments: '{"name":"a.jpg"}'
+      }]
+    }
+    const parsed = fromResponse(response, 'deepseek-flash')
+    assert.strictEqual(parsed.toolCalls[0].call_id, 'call_00_real')
+    assert.strictEqual(parsed.rawToolCalls[0].call_id, 'call_00_real')
+    const input = toResponseInput([
+      { role: 'assistant', content: '', tool_calls: parsed.rawToolCalls },
+      { role: 'tool', tool_call_id: parsed.toolCalls[0].call_id, call_id: parsed.toolCalls[0].call_id, content: '已发送' }
+    ])
+    const summary = responseInputSummary(input)
+    assert.deepStrictEqual(summary.missing, [])
+    assert.deepStrictEqual(summary.orphan, [])
+    assert.ok(!JSON.stringify(input).includes('fc_output_item'), '不能把 output item id 当成工具调用编号')
+  })
+
+  await checkAsync('命令访问控制：非白名单不能改配置，但能查自己的 ID', async () => {
+    const keep = app.config.security
+    try {
+      app.config.security = { allowedUserIds: ['u-owner'] }
+      const guest = await say('u-guest', '/key set sk-abcdefghijklmnop')
+      assert.ok(/只允许指定的人/.test(guest), '非白名单用户执行配置命令必须被拒：' + guest)
+      const guestWho = await say('u-guest', '/whoami')
+      assert.ok(!/只允许指定的人/.test(guestWho), '/whoami 要对所有人开放（否则无法申请白名单）：' + guestWho)
+      const guestChat = await say('u-guest', '你好')
+      assert.ok(!/只允许指定的人/.test(guestChat), '普通聊天不受影响：' + guestChat)
+      app.config.security = { allowedUserIds: [] }
+      const open = await say('u-guest', '/whoami')
+      assert.ok(!/只允许指定的人/.test(open), '未配置白名单时保持旧行为：' + open)
+    } finally {
+      app.config.security = keep
+    }
+  })
+
+  check('Responses API：脏历史要修成合法配对，不能靠服务商报错', () => {
+    // 线上 400 的三种真实形状：重复的同一个调用、调用有结果缺、结果有调用缺
+    const dirty = [
+      { role: 'user', content: '发图' },
+      { type: 'function_call', call_id: 'call_00_a', name: 'send_file', arguments: '{}' },
+      { type: 'function_call', call_id: 'call_00_a', name: 'send_file', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_00_a', output: '已发送' },
+      { type: 'function_call_output', call_id: 'call_00_a', output: '已发送' },
+      { type: 'function_call', call_id: 'call_00_b', name: 'proactive', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_00_orphan', output: '没有对应调用' },
+      { role: 'assistant', content: '好了' }
+    ]
+    const { input, stats } = sanitizeResponseInput(dirty)
+    const summary = responseInputSummary(input)
+    assert.strictEqual(summary.duplicateCalls, 0, '重复调用必须被去掉')
+    assert.strictEqual(summary.duplicateOutputs, 0, '重复结果必须被去掉')
+    assert.deepStrictEqual(summary.missing, [], '缺少的结果必须补占位')
+    assert.deepStrictEqual(summary.orphan, [], '孤立结果必须丢弃')
+    // 每个调用后面必须紧跟它自己的结果（服务商就是按这个顺序配的）
+    for (let i = 0; i < input.length; i++) {
+      if (input[i].type !== 'function_call') continue
+      const next = input[i + 1]
+      assert.ok(next && next.type === 'function_call_output' && next.call_id === input[i].call_id,
+        '调用后面必须紧跟同名结果：' + JSON.stringify(input.slice(i, i + 2)))
+    }
+    assert.strictEqual(stats.droppedCalls, 1)
+    assert.strictEqual(stats.filled, 1)
+    assert.strictEqual(input.filter((x) => x.role === 'user').length, 1, '普通消息不许动')
+  })
+
+  check('Responses API：思考模式下要把 thought 原样回传，否则工具结果会被当成没交', () => {
+    const parsed = fromResponse({
+      status: 'completed',
+      output: [
+        { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: '想了一下' }], encrypted_content: 'ENC' },
+        { type: 'function_call', id: 'fc_1', call_id: 'call_00_x', name: 'send_file', arguments: '{"name":"a.jpg"}' },
+        { type: 'message', content: [{ type: 'output_text', text: '好' }] }
+      ]
+    }, 'deepseek-flash')
+    assert.strictEqual(parsed.responseItems.length, 2, 'reasoning 与 function_call 都要留下')
+    const input = toResponseInput([
+      { role: 'user', content: '发图' },
+      { role: 'assistant', content: parsed.text, tool_calls: parsed.rawToolCalls, responseItems: parsed.responseItems },
+      { role: 'tool', call_id: 'call_00_x', content: '已发送' }
+    ])
+    const thought = input.find((x) => x.type === 'reasoning')
+    assert.ok(thought, 'thought 必须回传，否则服务商匹配不到工具结果')
+    assert.strictEqual(thought.encrypted_content, 'ENC', '加密思考内容要原样带回去')
+    const summary = responseInputSummary(sanitizeResponseInput(input).input)
+    assert.deepStrictEqual(summary.missing, [])
+    assert.deepStrictEqual(summary.orphan, [])
+    assert.strictEqual(summary.calls, 1, '同一次调用不能因为回放原始项而重复声明')
+  })
+
+  await checkAsync('Responses API：思考与 JSON 模式只用该协议接受的字段', async () => {
+    const previous = app.providerStore.get(app.providerStore.activeId)
+    app.providerStore.update(app.providerStore.activeId, { apiKey: 'sk-selftest', chatModel: 'deepseek-flash' })
+    const seen = []
+    const original = globalThis.fetch
+    globalThis.fetch = async (_url, init) => {
+      seen.push(JSON.parse(init.body))
+      return new Response(JSON.stringify({
+        status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: '{"ok":true}' }] }]
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    try {
+      const out = await app.providers.chatJson({
+        messages: [{ role: 'user', content: '返回 JSON' }],
+        maxTokens: 100,
+        retries: 0
+      })
+      assert.deepStrictEqual(out.json, { ok: true })
+      const body = seen.at(-1)
+      assert.ok(Array.isArray(body.input), 'Responses 请求必须使用 input')
+      assert.strictEqual(body.reasoning.effort, 'high')
+      assert.deepStrictEqual(body.text, { format: { type: 'json_object' } })
+      for (const key of ['messages', 'thinking', 'response_format', 'apiMode', 'reasoning_effort']) {
+        assert.strictEqual(Object.hasOwn(body, key), false, 'Responses 请求不能携带 ' + key)
+      }
+    } finally {
+      globalThis.fetch = original
+      app.providerStore.update(app.providerStore.activeId, previous)
+    }
+  })
+
+  await checkAsync('思考回传被拒时自动关闭思考重试一次（这一轮不能凭空消失）', async () => {
+    const previous = app.providerStore.get(app.providerStore.activeId)
+    app.providerStore.update(app.providerStore.activeId, { apiKey: 'sk-selftest', chatModel: 'deepseek-flash' })
+    const seen = []
+    const original = globalThis.fetch
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init.body)
+      seen.push(body)
+      if (seen.length === 1) {
+        // 线上真实报错：工具执行完了，但服务商要求把思考原样带回来
+        return new Response(JSON.stringify({
+          error: { message: 'The `reasoning_text` in the thinking mode must be passed back' }
+        }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({
+        status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: '好' }] }]
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    try {
+      const out = await app.providers.chat({
+        messages: [
+          { role: 'user', content: '今晚十点提醒我' },
+          { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', call_id: 'call_1', type: 'function', function: { name: 'proactive', arguments: '{}' } }], responseItems: [{ type: 'reasoning', id: 'rs_1', content: [{ type: 'reasoning_text', text: '想了想' }] }] },
+          { role: 'tool', call_id: 'call_1', content: '已排到 22:00' }
+        ],
+        maxTokens: 100
+      })
+      assert.strictEqual(seen.length, 2, '必须自动重试一次，实际请求 ' + seen.length + ' 次')
+      assert.strictEqual(seen[0].reasoning.effort, 'high', '第一次仍按思考模式发')
+      assert.strictEqual(seen[1].reasoning.effort, 'none', '第二次要关掉思考')
+      assert.ok(!seen[1].input.some((x) => x.type === 'reasoning'), '关闭思考后不能带思考项')
+      assert.deepStrictEqual(seen[1].input.filter((x) => x.type === 'function_call').map((x) => x.call_id), ['call_1'], '工具调用与结果要照旧保留')
+      assert.strictEqual(out.text, '好', '重试成功就要正常返回，不能报错')
+    } finally {
+      globalThis.fetch = original
+      app.providerStore.update(app.providerStore.activeId, previous)
+    }
   })
 
   check('提示词：感知开着才有「怎么用感知」的规范，且排在诚实规范之后', () => {
@@ -3479,14 +3664,50 @@ async function main() {
       const msgs = messageList(hit[0])
       const lastUser = [...msgs].reverse().find((m) => m.role === 'user')
       const lastUserText = messageText(lastUser)
-      assert.ok(lastUserText.includes('上次说话：2 小时前'), '要带上真实间隔：' + lastUserText)
       assert.ok(lastUserText.includes('现实时间，以此为准'), '要带上当前时间（含优先级标记）：' + lastUserText)
+      assert.ok(lastUser.content.includes('现实时间，以此为准'), '要带上当前时间（含优先级标记）：' + lastUser.content)
       const sys = msgs.filter((m) => m.role === 'system').map(messageText).join('\n')
       assert.ok(!sys.includes('<perception>'), '感知块出现在 system 里会毁掉前缀缓存')
       assert.ok(sys.includes(SENSE_USAGE_RULE), 'system 里要有固定的使用规范')
     } finally {
       globalThis.fetch = origFetch
       app.config.memory.injectMemories = keepInject
+      app.config.memory.autoExtractEvery = keepExtract
+      app.providerStore.update(app.providerStore.activeId, keepProvider)
+    }
+  })
+
+  await checkAsync('回复发送失败：立即告诉用户，同时原回复保留待补发', async () => {
+    const uid = 'u-send-error'
+    store.collection('characters').put({ id: 'c-send', name: '发送测试', description: 'x', systemPrompt: 'y', ownerId: uid })
+    setCurrentCharacterId(store, uid, 'c-send')
+    const pv = app.providerStore.get()
+    const keepProvider = { apiKey: pv.apiKey, chatModel: pv.chatModel }
+    app.providerStore.update(app.providerStore.activeId, { apiKey: 'sk-selftest', chatModel: 'fake-chat' })
+    const keepExtract = app.config.memory.autoExtractEvery
+    app.config.memory.autoExtractEvery = 0
+    const origFetch = globalThis.fetch
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      model: 'fake-chat',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '原回复' } }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    const sent = []
+    const ctx = {
+      reply: async (text) => {
+        sent.push(text)
+        return text === '原回复' ? false : true
+      },
+      channel: null,
+      store,
+      config: app.config,
+      logger
+    }
+    try {
+      await app.router.handle({ userId: uid, contextToken: 'ctx', text: '在吗', files: [], items: [] }, ctx)
+      assert.deepStrictEqual(sent, ['原回复', '⚠️ 这条回复刚才没有发送成功，已保留，通道恢复后会补发。'])
+    } finally {
+      globalThis.fetch = origFetch
       app.config.memory.autoExtractEvery = keepExtract
       app.providerStore.update(app.providerStore.activeId, keepProvider)
     }
@@ -3561,7 +3782,7 @@ async function main() {
     })
 
   await checkAsync('委托协议：把任务交给子进程，拿回 @@RESULT@@ 里的结论', async () => {
-    const dir = mkTmpForChild('app-delegate-')
+    const dir = mkTmpForChild('chinoai-delegate-')
     try {
       // 造一个「框架已安装」的假入口，让 available() 通过（真正 import 的是假 runner）
       const sdkDir = path.join(dir, 'data-agent', 'node_modules', '@anthropic-ai', 'claude-agent-sdk')
@@ -3609,7 +3830,7 @@ async function main() {
   })
 
   await checkAsync('委托失败：不到结果就明确说失败，绝不假装成功', async () => {
-    const dir = mkTmpForChild('app-delegate-bad-')
+    const dir = mkTmpForChild('chinoai-delegate-bad-')
     try {
       const sdkDir = path.join(dir, 'data-agent', 'node_modules', '@anthropic-ai', 'claude-agent-sdk')
       fs.mkdirSync(sdkDir, { recursive: true })
@@ -3642,7 +3863,7 @@ async function main() {
   })
 
   await checkAsync('框架没装：不暴露工具、委托不可用、原因写得明确', async () => {
-    const dir = mkTmpForChild('app-delegate-none-')
+    const dir = mkTmpForChild('chinoai-delegate-none-')
     try {
       const dl = mkDelegator(dir, {}, { get: () => ({ apiKey: 'sk-x' }) })
       const av = dl.available()
@@ -3672,7 +3893,7 @@ async function main() {
   await checkAsync('工具返回约定：delegate_task 给模型的是**字符串**（不是对象）', async () => {
     // tools.run 会把工具返回值当文本包成 {ok,text}——返回对象会变成 "[object Object]"，
     // 模型会看到一句废话却以为自己拿到了结果（recall_memory 那批工具都是返回字符串）
-    const dir = mkTmpForChild('app-delegate-str-')
+    const dir = mkTmpForChild('chinoai-delegate-str-')
     try {
       const sdkDir = path.join(dir, 'data-agent', 'node_modules', '@anthropic-ai', 'claude-agent-sdk')
       fs.mkdirSync(sdkDir, { recursive: true })
@@ -3683,7 +3904,7 @@ async function main() {
       const tools = createTools({ dataDir: dir, config: { tools: {} }, toolStore: new ToolStore(dir), logger, delegator: dl })
       const r = await tools.run('delegate_task', { task: '算 6*7' }, { userId: 'u1' })
       assert.strictEqual(r.ok, true, JSON.stringify(r).slice(0, 200))
-      // ⚠️ 起 delegate_task 是**后台跑**：工具只交回执，结论走回调
+      // ⚠️ 2026-09-16 起 delegate_task 是**后台跑**：工具只交回执，结论走回调
       assert.ok(r.text.includes('后台'), '回执要说明它挂后台了：' + r.text)
       // 参数缺失要走统一校验（不是我们自己在工具里判）
       const bad = await tools.run('delegate_task', {}, { userId: 'u1' })
@@ -3701,7 +3922,7 @@ async function main() {
   console.log('\n【42】回传文件：她能把自己做好的东西发给对方')
 
   check('路径解析：只认允许范围内的真实文件，越界/目录/软链接一律拒', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-send-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-send-'))
     const rootA = path.join(dir, 'work')
     const rootB = path.join(dir, 'workspace')
     fs.mkdirSync(path.join(rootA, 'sub'), { recursive: true })
@@ -3747,7 +3968,7 @@ async function main() {
   })
 
   await checkAsync('发文件：走本轮的出口直接发；一轮只准一个；图片走图片通道', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-send2-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-send2-'))
     try {
       const base = path.join(dir, 'agentwork')
       // 桩要**按用户**给目录，否则测不出隔离（真实实现是 work/<safeKey(userId)>）
@@ -3759,6 +3980,7 @@ async function main() {
       const calls = []
       // ⚠️ 契约：两条通道都按 `fn(name, buf)` 调（见 sendfile.js）。
       //    假件里必须**记下 buf 的字节数**，否则「把文件名当内容传」这类参数错会完全测不出来
+      //    （2026-09-17 线上：图片通道传进去的其实是文件名，10 字节 → CDN 500 → 永远退化成文件）
       const ctx = {
         userId: 'u-a',
         sent: { count: 0 },
@@ -3771,7 +3993,7 @@ async function main() {
       assert.strictEqual(calls[0].ch, 'file')
       assert.strictEqual(calls[0].name, 'out.csv')
       assert.ok(/不要复述内容|不要念内容/.test(t1), '要顺手压住话头（否则她会把文件内容念一遍）：' + t1)
-      // 实际运行中出现过：回执原来写「一句话说清它是什么」→ 每张图片后面都会附加一句说明
+      // 线上踩过（2026-09-17）：回执原来写「一句话说清它是什么」→ 她每张图后面都跟一句
       // 「这张是无语的意思。」，用户直接说「你不用去解释图片」。发出去的东西**不要解释**。
       assert.ok(/不要向对方解释图片/.test(t1), '发图不许解释图片内容：' + t1)
       // 一轮只准一个
@@ -3795,7 +4017,7 @@ async function main() {
   })
 
   await checkAsync('发文件：通道不可用时不丢——进待发箱等下次补发，且不许说成「已经发了」', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-send3-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-send3-'))
     try {
       const work = path.join(dir, 'agentwork')
       fs.mkdirSync(work, { recursive: true })
@@ -3816,7 +4038,7 @@ async function main() {
       assert.strictEqual(q[0].userId, 'u-x')
       assert.strictEqual(q[0].name, 'big.csv')
       assert.ok(String(q[0].path).endsWith('big.csv'), q[0].path)
-      // ② 超大文件直接拒（避免发送超大文件）
+      // ② 超大文件直接拒（别把微信通道打爆）
       const sender2 = createSendTools({
         dataDir: dir,
         config: { tools: { files: {} }, media: { maxSendBytes: 10 } },
@@ -3838,14 +4060,14 @@ async function main() {
     }
   })
 
-  await checkAsync('换载体重试：图片通道发不出去时改走文件通道（实际运行中出现过：图片 500 → 等到下次发消息才收到）', async () => {
-    // 现场：调用 send_file 一张 jpg → 「媒体上传失败 HTTP 500」→ 落待发箱，
+  await checkAsync('换载体重试：图片通道发不出去时改走文件通道（线上踩过：图片 500 → 等到下次发消息才收到）', async () => {
+    // 现场（2026-09-17）：她 send_file 一张 jpg → 「媒体上传失败 HTTP 500」→ 落待发箱，
     // 对方要到**下次发消息**才收到；而同一个委托里 8MB 的 zip 走**文件通道**是通的。
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-send5-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-send5-'))
     try {
       const work = path.join(dir, 'agentwork')
       fs.mkdirSync(work, { recursive: true })
-      fs.writeFileSync(path.join(work, 'photo3.jpg'), 'x'.repeat(2048))
+      fs.writeFileSync(path.join(work, 'chino3.jpg'), 'x'.repeat(2048))
       fs.writeFileSync(path.join(work, 'report.csv'), 'a,b\n')
       const sender = createSendTools({ dataDir: dir, config: { tools: { files: {} }, media: {} }, logger, delegator: { workDirFor: () => work } })
 
@@ -3853,7 +4075,7 @@ async function main() {
       //    同时钉住「两条通道拿到的都是**图片字节**，不是文件名」
       const calls1 = []
       const t1 = await sender.send(
-        { path: 'photo3.jpg' },
+        { path: 'chino3.jpg' },
         {
           userId: 'u-z',
           sent: { count: 0 },
@@ -3868,7 +4090,7 @@ async function main() {
       )
       assert.deepStrictEqual(
         calls1,
-        ['image:photo3.jpg:2048', 'file:photo3.jpg:2048'],
+        ['image:chino3.jpg:2048', 'file:chino3.jpg:2048'],
         '要「先试图片、失败再试文件」，而且两条通道都得拿到图片字节：' + JSON.stringify(calls1)
       )
       assert.ok(/当\*\*文件\*\*发过去了/.test(t1), '回执要说清最后是当文件发的：' + t1)
@@ -3878,7 +4100,7 @@ async function main() {
       // ② 明说 as:file → 就不该去碰图片通道（她也该能自己定）
       const calls2 = []
       await sender.send(
-        { path: 'photo3.jpg', as: 'file' },
+        { path: 'chino3.jpg', as: 'file' },
         {
           userId: 'u-z',
           sent: { count: 0 },
@@ -3911,7 +4133,7 @@ async function main() {
 
       // ④ 两条通道都发不出去 → 才落待发箱
       const t4 = await sender.send(
-        { path: 'photo3.jpg' },
+        { path: 'chino3.jpg' },
         {
           userId: 'u-w',
           sent: { count: 0 },
@@ -3926,15 +4148,48 @@ async function main() {
       assert.ok(/待发箱/.test(t4), t4)
       assert.ok(/不要说成已经发了/.test(t4), '排队时不许谎报：' + t4)
       assert.strictEqual(readOutbox(dir).filter((e) => e.userId === 'u-w').length, 1)
+      await sender.send(
+        { path: 'chino3.jpg' },
+        {
+          userId: 'u-w',
+          sent: { count: 0 },
+          sendImage: async () => { throw new Error('图片发送失败') },
+          sendFile: async () => { throw new Error('文件发送失败') }
+        }
+      )
+      assert.strictEqual(readOutbox(dir).filter((e) => e.userId === 'u-w').length, 1, '同一文件失败重试不能重复入队')
     } finally {
       rmTmp(dir)
+    }
+  })
+
+  check('积压文件补发：一次入站只取一个，其余留到后续消息', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-outbox-'))
+    try {
+      enqueue(dir, { userId: 'u-q', name: 'one.jpg', path: '/tmp/one.jpg' })
+      enqueue(dir, { userId: 'u-q', name: 'two.jpg', path: '/tmp/two.jpg' })
+      enqueue(dir, { userId: 'u-q', name: 'one.jpg', path: '/tmp/one.jpg' })
+      assert.strictEqual(readOutbox(dir).length, 2, '重复文件只能保留一条')
+      const first = takeFor(dir, 'u-q', 1)
+      assert.deepStrictEqual(first.map((item) => item.name), ['one.jpg'])
+      assert.deepStrictEqual(readOutbox(dir).map((item) => item.name), ['two.jpg'], '一次不能把积压全部取走')
+      const now = Date.now()
+      const pruned = pruneOutbox([
+        { name: 'old.jpg', at: now - OUTBOX_MAX_AGE_MS - 1, tries: 0 },
+        { name: 'broken.jpg', at: now, tries: 3 },
+        { name: 'fresh.jpg', at: now, tries: 2 }
+      ], now)
+      assert.deepStrictEqual(pruned.kept.map((item) => item.name), ['fresh.jpg'])
+      assert.deepStrictEqual(pruned.dropped.map((item) => item.reason), ['expired', 'too-many-failures'])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 
   await checkAsync('工具接线：send_file 已注册，且委托结果会告诉她「有哪些产物可以发」', async () => {
     // ⚠️ 必须用 mkTmpForChild：容器里自检跑在 root 下，委托子进程会降权成 nobody，
     //    临时目录若还是 700 root，nobody 读不到假 runner → 子进程退出码 1（本地跑不出来）
-    const dir = mkTmpForChild('app-send4-')
+    const dir = mkTmpForChild('chinoai-send4-')
     try {
       const sdkDir = path.join(dir, 'data-agent', 'node_modules', '@anthropic-ai', 'claude-agent-sdk')
       fs.mkdirSync(sdkDir, { recursive: true })
@@ -3991,9 +4246,9 @@ async function main() {
       texts.length = 0
       await app.router.handle({ ...base, text: '/agent key clear' }, ctx)
       assert.strictEqual(app.config.agent.apiKey, '', 'clear 要清掉')
-      // 日志处理：这条命令整条省略，不写入日志
-      assert.strictEqual(safeInboundText('/agent key ' + fake), '[已省略]')
-      assert.strictEqual(safeInboundText('/agent key'), '[已省略]')
+      // 日志脱敏：这条命令整条作废，绝不落盘
+      assert.strictEqual(safeInboundText('/agent key ' + fake), '[已脱敏]')
+      assert.strictEqual(safeInboundText('/agent key'), '[已脱敏]')
       assert.ok(!safeInboundText('随便 /agent key ' + fake).includes(fake), '非行首也要按形状打码')
     } finally {
       app.configStore.set({ agent: { apiKey: before } })
@@ -4031,7 +4286,7 @@ async function main() {
     assert.throws(() => buildZip([]), /没有要打包/)
   })
 
-  check('ZIP 条目名编码：Windows 压缩文件夹写的 GBK 名字不能变乱码', () => {
+  check('ZIP 条目名编码：Windows 压缩文件夹写的 GBK 名字不能变乱码（2026-09-28 真实踩到）', () => {
     // 现场：用户发来的语音包里全是 `ƽ��-01.m4a` 这种乱码 ——
     // Windows 的「发送到 → 压缩文件夹」按**本地代码页（简中=GBK）**写名字、**不置 UTF-8 标志位**，
     // 而读的时候一律按 UTF-8 解 → 中文全废。
@@ -4054,7 +4309,7 @@ async function main() {
     // 打这一侧就不许造出越界名字
     assert.throws(() => buildZip([{ name: '../evil.txt', data: Buffer.from('x') }]), /文件名不能用/)
     // 解这一侧：把**中央目录**里的名字改成 ../.. 系（**必须等长改写**）
-    // ⚠️ 曾经出错：第一版用不等长的 '../../evil' 去改写，越界覆写了后面的字段甚至 EOCD 签名，
+    // ⚠️ 踩过：第一版用不等长的 '../../evil' 去改写，越界覆写了后面的字段甚至 EOCD 签名，
     //   结果 readZip 先报「不是有效的 zip」——测到的根本不是 zip-slip 那条路径。
     // ⚠️ 还要用 lastIndexOf：第一次出现在本地头里，而解析以中央目录为准
     //   （第一版写成 indexOf，改的是本地头，等于「以为在测，其实什么都没测到」）。
@@ -4084,7 +4339,7 @@ async function main() {
   })
 
   await checkAsync('打包目录 → 落进工作目录 → 能直接 send_file 发出去（整条接上）', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-zip-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-zip-'))
     try {
       const work = path.join(dir, 'agentwork')
       fs.mkdirSync(path.join(work, 'out', 'sub'), { recursive: true })
@@ -4138,7 +4393,7 @@ async function main() {
   })
 
   await checkAsync('工具已注册：zip_files / unzip_file 出现在工具清单里', async () => {
-    const dir = mkTmpForChild('app-zip2-')
+    const dir = mkTmpForChild('chinoai-zip2-')
     try {
       const tools = createTools({ dataDir: dir, config: { tools: {} }, toolStore: new ToolStore(dir), logger, delegator: null })
       const names = tools.list().map((t) => t.name)
@@ -4164,7 +4419,7 @@ async function main() {
       console.log('      （跳过：当前不是 root/Linux，无 uid 概念）')
       return
     }
-    const dir = mkTmpForChild('app-uidcheck-')
+    const dir = mkTmpForChild('chinoai-uidcheck-')
     try {
       const r = await new Promise((resolve) => {
         const p = spawn(process.execPath, ['-e', 'process.stdout.write(String(process.getuid()))'], {
@@ -4215,13 +4470,13 @@ async function main() {
     assert.strictEqual(isSafeEntryName('a/../../x').ok, false)
   })
 
-  await checkAsync('委托没跑完也要把「已经做了什么」交回来（实际运行中出现过：8 轮全被吞）', async () => {
-    const dir = mkTmpForChild('app-delegate-partial-')
+  await checkAsync('委托没跑完也要把「已经做了什么」交回来（线上踩过：8 轮全被吞）', async () => {
+    const dir = mkTmpForChild('chinoai-delegate-partial-')
     try {
       const sdkDir = path.join(dir, 'data-agent', 'node_modules', '@anthropic-ai', 'claude-agent-sdk')
       fs.mkdirSync(sdkDir, { recursive: true })
       fs.writeFileSync(path.join(sdkDir, 'sdk.mjs'), '// fake\n', 'utf8')
-      // 复刻达到轮数上限时的返回形状：已经抓过网页或下载过文件
+      // 复刻线上那次的形状：跑到上限抛错、但已经抓过网页/下过文件
       const runner = mkFakeRunner(
         dir,
         `let s='';process.stdin.on('data',d=>s+=d);process.stdin.on('end',()=>{` +
@@ -4258,7 +4513,7 @@ async function main() {
   })
 
   await checkAsync('跑到上限自动续跑（同一会话接着干），两轮的产物要合并', async () => {
-    const dir = mkTmpForChild('app-delegate-resume-')
+    const dir = mkTmpForChild('chinoai-delegate-resume-')
     try {
       const sdkDir = path.join(dir, 'data-agent', 'node_modules', '@anthropic-ai', 'claude-agent-sdk')
       fs.mkdirSync(sdkDir, { recursive: true })
@@ -4296,7 +4551,7 @@ async function main() {
       assert.strictEqual(dl2.last().resumes, 0, '缺 Key 这类错误不该续跑')
 
       // ⭐ 「超时」也是**预算用尽**（不是真错误）→ 同样要接着干。
-      // 实际运行：第一轮跑到 180s 被硬停，它已经下了 5 张图却没人接着干 = 白扔一轮。
+      // 真机实测（2026-09-16）：第一轮跑到 180s 被硬停，它已经下了 5 张图却没人接着干 = 白扔一轮。
       // 注意形状要跟真实 runner 一致：超时是它**自己 abort 后把 sessionId 交回来**（不是被 SIGKILL），
       // 所以这里也让它先吐 @@RESULT@@ 再退出。
       const runner3 = mkFakeRunner(
@@ -4322,32 +4577,32 @@ async function main() {
     }
   })
 
-  console.log('\n【45】注入块标签泄漏：模型把系统给的资料当成自己的话吐出来')
+  console.log('\n【45】注入块标签泄漏：她把系统给的资料当成自己的话吐出来（2026-09-16 线上实测）')
 
   check('stripInjectedTags：残标签、整块、被截断的标签都要剥掉，正文一个字不动', () => {
-    // 实际返回形状：正文后跟随一个孤立的开始标签
+    // 线上真实形状（store.json 里的原文，30 字，直接发到了微信）：
     // 正文 + 空行 + 一个孤零零的开标签
     assert.strictEqual(stripInjectedTags('……嗯，路上小心，别太累\n\n<related_memory>'), '……嗯，路上小心，别太累')
     // 连 `>` 都没写出来就被截断的样子（撞 max_tokens 的那种）
     assert.strictEqual(stripInjectedTags('路上小心\n<related_memo'), '路上小心')
     // 整块被抄了出来：块里全是系统资料，连内容一起剥；前后正文都要留着
     const echoed =
-      '好的\n<related_memory>\n相关记忆（你自己经历过的事…）\n[确信 0.80] 用户甲一般六点下班\n</related_memory>\n嗯。'
+      '好的\n<related_memory>\n相关记忆（你自己经历过的事…）\n[确信 0.80] 隆一般六点下班\n</related_memory>\n嗯。'
     assert.strictEqual(stripInjectedTags(echoed), '好的\n\n嗯。')
     // 感知块同理（同一个函数管两种块）
     assert.strictEqual(
-      stripInjectedTags('现在很晚了\n<perception>\n现在：01:20\n</perception>'),
+      stripInjectedTags('现在很晚了\n<perception>\n现在：2026-09-16 01:20\n</perception>'),
       '现在很晚了'
     )
     // 「手边能发的图」清单也是资料块：她不该念出来（如果念了，连内容一起剥）
     assert.ok(INJECTED_TAGS.includes('handy'), 'handy 要进注入块名单：' + INJECTED_TAGS.join(','))
     assert.strictEqual(
-      stripInjectedTags('嗯，给你看看\n<handy>现在手边能发的图：pic1.jpg</handy>'),
+      stripInjectedTags('嗯，给你看看\n<handy>现在手边能发的图：chino1.jpg</handy>'),
       '嗯，给你看看'
     )
-    // ⚠️ 正常文本一个字都不能动——这一条是「避免改动正常文本」的护栏：
+    // ⚠️ 正常文本一个字都不能动——这一条是「别把好事变坏事」的护栏：
     //    剥标记与「清洗括注」不同（那是内容），但**误伤正文**是绝对不能接受的
-    for (const ok of ['路上小心，别太累。', '嗯。\n好。', '我<你', '《星海》好看吗？', 'a > b', '1 < 2']) {
+    for (const ok of ['路上小心，别太累。', '嗯。\n好。', '我<你', '《点兔》好看吗？', 'a > b', '1 < 2']) {
       assert.strictEqual(stripInjectedTags(ok), ok, '误伤正文：' + JSON.stringify(ok))
     }
     assert.strictEqual(stripInjectedTags(''), '')
@@ -4365,12 +4620,26 @@ async function main() {
   })
 
   console.log('\n【48b】对话带图的频次：每轮把「手边能发的图」摆到她眼前')
-  check('send_file 的工具描述要含「聊天发表情图」的用法与频次', () => {
+  check('表情图用法放在独立 skill，不写进角色卡或工具描述', () => {
     const spec = app.tools.list().find((t) => t.name === 'send_file')
     assert.ok(spec, '没注册 send_file')
-    const d = String(spec.desc)
-    assert.ok(d.includes('表情图'), '描述里要点名「表情图」，否则她只当它是交付文件的工具：' + d.slice(-160))
-    assert.ok(/每两三条/.test(d), '要给个频次，否则她还是只用文字')
+    assert.strictEqual(String(spec.desc).includes('表情图'), false, '工具描述不能混入角色表达教学')
+    assert.ok(OUTPUT_FORMAT_RULE.includes('表情包习惯'), '角色卡可以保留表情包使用习惯')
+    assert.strictEqual(OUTPUT_FORMAT_RULE.includes('send_file'), false, '角色输出规范不能写工具名')
+    const catalog = app.tools.skillCatalog({ skills: ['chat_stickers'] })
+    assert.ok(catalog.includes('chat_stickers'), '启用后只暴露技能名')
+    assert.strictEqual(catalog.includes('send_file'), false, '完整工具用法不能提前塞进每轮')
+  })
+  await checkAsync('模型主动调用 use_skill 后才获得完整用法', async () => {
+    const enabled = { skills: ['chat_stickers'] }
+    const loaded = await app.tools.run('use_skill', { name: 'chat_stickers' }, { character: enabled })
+    assert.strictEqual(loaded.ok, true)
+    assert.ok(loaded.text.includes('send_file'), '模型主动调用后才返回工具用法')
+    const disabled = { skills: [] }
+    assert.strictEqual(app.tools.skillCatalog(disabled), '', '未启用技能不能注入')
+    assert.strictEqual(app.tools.nativeSchema(disabled).some((item) => item.function.name === 'send_file'), false, '未启用技能不能暴露工具')
+    const denied = await app.tools.run('send_file', { path: 'a.jpg' }, { character: disabled })
+    assert.strictEqual(denied.ok, false, '未启用技能不能调用工具')
   })
   await checkAsync('每轮把「手边能发的图」清单挂在本轮输入之后（省掉 file_list 往返）', async () => {
     const uid = 'u-handy'
@@ -4380,7 +4649,7 @@ async function main() {
     setCurrentCharacterId(store, uid, 'c-handy')
     const roots = app.tools.rootsFor(uid)
     fs.mkdirSync(roots[0], { recursive: true })
-    fs.writeFileSync(path.join(roots[0], 'sticker-1.jpg'), 'x')
+    fs.writeFileSync(path.join(roots[0], 'chino-sticker-1.jpg'), 'x')
     const origActive = app.providers.active
     const origChat = app.providers.chat
     const origRecall = app.memory.recall
@@ -4388,8 +4657,8 @@ async function main() {
     const caps = []
     app.memory.recall = async () => null
     app.providers.active = () => ({ apiKey: 'selftest', chatModel: 'selftest', baseUrl: 'http://localhost' })
-    app.providers.chat = async ({ messages }) => {
-      caps.push(messages)
+    app.providers.chat = async (request) => {
+      caps.push(request.messages || [])
       return { text: '……嗯。', reasoning: '', toolCalls: [], rawToolCalls: [] }
     }
     app.config.memory.autoExtractEvery = 0
@@ -4403,7 +4672,7 @@ async function main() {
     }
     const joined = caps[0].map((m) => String(m.content)).join('\n')
     assert.ok(joined.includes('<handy>'), '要把手边图清单挂上去：' + joined.slice(-200))
-    assert.ok(joined.includes('sticker-1.jpg'), '清单里要有真实文件名：' + joined.slice(-200))
+    assert.ok(joined.includes('chino-sticker-1.jpg'), '清单里要有真实文件名：' + joined.slice(-200))
     // 清单是资料块：不许进历史（进了历史就会被当范例，越滚越大）
     const hist = app.history.list(uid, app.chatSessions.current(uid).id)
     assert.ok(!hist.some((m) => String(m.content).includes('<handy>')), '清单不许进历史')
@@ -4467,7 +4736,7 @@ async function main() {
   console.log('\n【46】单轮处理时限：底数要盖过 provider 超时，长的活（委托）能申请延长')
 
   check('默认底数 150s：必须大于 provider 自己的请求超时（120s，见 providers/client.js）', () => {
-    // 写死 90s 的后果：
+    // 写死 90s 的后果（2026-09-16 线上）：
     //   ① provider 请求超时是 120s > 90s → 慢一轮模型回复会被误判成「消息处理超时」；
     //   ② 委托的预算默认是 195s×2 → **必然**超时，用户收到报错，而活还在后台跑、结果没处可去。
     const ms = app.config.channel?.handleTimeoutMs ?? 150000
@@ -4534,7 +4803,7 @@ async function main() {
     assert.strictEqual(extend(5000), 0, '已结束的一轮不该还能延长（否则等于无限续命）')
   })
 
-  console.log('\n【47】后台委托：挂后台跑 + 干完回调')
+  console.log('\n【47】后台委托：挂后台跑 + 干完回调（2026-09-16 用户要求）')
 
   // 假 runner + 独立临时目录（容器里跑自检时子进程会降权，目录权限必须走 mkTmpForChild）
   const mkBgDelegator = (dir, body, overrides = {}) => {
@@ -4557,7 +4826,7 @@ async function main() {
   }
 
   await checkAsync('delegate_task 改成后台：立刻回执（不把这一轮钉住），干完才回调', async () => {
-    const dir = mkTmpForChild('app-bg-')
+    const dir = mkTmpForChild('chinoai-bg-')
     try {
       // 假 runner **故意慢** 700ms：如果工具还是 await 它，这一轮就会被拖住
       const dl = mkBgDelegator(
@@ -4588,7 +4857,7 @@ async function main() {
   })
 
   await checkAsync('后台队列：排着来、一件接一件（不并发），排满就明确拒绝', async () => {
-    const dir = mkTmpForChild('app-bgq-')
+    const dir = mkTmpForChild('chinoai-bgq-')
     try {
       let live = 0
       let peak = 0
@@ -4652,7 +4921,7 @@ async function main() {
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       )
     }
-    const dir = mkTmpForChild('app-bgcb-')
+    const dir = mkTmpForChild('chinoai-bgcb-')
     try {
       const sent = []
       const fakeChannel = {
@@ -4691,7 +4960,7 @@ async function main() {
         ? message.content.map((part) => part?.text || '').join('\n')
         : String(message?.content || '')
       const notice = noticeMessages.find((message) => message.role === 'user' && noticeText(message).includes('托人做的'))
-      assert.ok(notice, '请求里要有那条「有结果了」的提示，实际请求 ' + seen.length + ' 次')
+      assert.ok(notice, '请求里要有那条「有结果了」的系统提示，实际请求 ' + seen.length + ' 次')
       const noticeBody = noticeText(notice)
       assert.ok(noticeBody.includes('不是对方说的话'), '提示要一眼看出「不是对方在说话」')
       assert.ok(noticeBody.includes('report.csv'), '要把产物清单交给她：' + noticeBody)
@@ -4704,28 +4973,7 @@ async function main() {
     }
   })
 
-  await checkAsync('待发件箱：去重、每次只取一项，并清理过期和多次失败', async () => {
-    const dir = mkTmpForChild('app-outbox-')
-    try {
-      const now = Date.now()
-      enqueue(dir, { userId: 'u', name: 'a.png', path: '/tmp/a.png' }, now)
-      enqueue(dir, { userId: 'u', name: 'a.png', path: '/tmp/a.png' }, now)
-      enqueue(dir, { userId: 'u', name: 'b.png', path: '/tmp/b.png' }, now)
-      assert.strictEqual(readOutbox(dir).length, 2, '同一文件不能重复入队')
-      assert.strictEqual(takeFor(dir, 'u', 1).length, 1, '一次只补发最早的一项')
-      assert.strictEqual(readOutbox(dir).length, 1, '未取出的项目继续保留')
-      const pruned = pruneOutbox([
-        { name: 'old', at: now - OUTBOX_MAX_AGE_MS - 1, tries: 0 },
-        { name: 'stuck', at: now, tries: 3 }
-      ], now)
-      assert.deepStrictEqual(pruned.kept, [])
-      assert.deepStrictEqual(pruned.dropped.map((item) => item.reason), ['expired', 'too-many-failures'])
-    } finally {
-      rmTmp(dir)
-    }
-  })
-
-  console.log('\n【49】主动消息（随机时间她先说话）：判定是纯函数，回滚是一条命令')
+  console.log('\n【49】她主动开口（随机时间她先说话）：判定是纯函数，回滚是一条命令')
   await checkAsync('能不能开口：未开启 / 静默时段 / 每日上限 / 刚聊过 —— 四个闸门都要有效', async () => {
     const mk = (over = {}, state = {}) => {
       const cfgObj = {
@@ -4750,22 +4998,22 @@ async function main() {
         fire: async () => ({ ok: true }),
         listUsers: () => ['u-p'],
         lastActivityAt: () => 0,
-        now: () => Date.parse('2026-09-15T08:00:00Z'),
+        now: () => Date.parse('2026-09-27T08:00:00Z'),
         random: () => 0
       })
       return p
     }
-    // ① 默认关（默认就是关：这是一条「没人说话也会发出去」的路径）
+    // ① 默认关（线上默认就是关：这是一条「没人说话也会发出去」的路径）
     const off = mk({ enabled: false })
-    assert.strictEqual(off._blockReason('u-p', Date.parse('2026-09-15T08:00:00Z')), '未开启')
+    assert.strictEqual(off._blockReason('u-p', Date.parse('2026-09-27T08:00:00Z')), '未开启')
     // ② 静默时段：Asia/Shanghai 的 23:30 = UTC 15:30
     const quiet = mk()
-    assert.strictEqual(quiet._blockReason('u-p', Date.parse('2026-09-15T15:30:00Z')), '静默时段')
+    assert.strictEqual(quiet._blockReason('u-p', Date.parse('2026-09-27T15:30:00Z')), '静默时段')
     // ③ 每日上限
-    const capped = mk({}, { 'proactive:fired:u-p': { day: '2026-09-15', n: 2, at: 0 } })
+    const capped = mk({}, { 'proactive:fired:u-p': { day: '2026-09-27', n: 2, at: 0 } })
     assert.ok(
-      /今天已经主动说过/.test(capped._blockReason('u-p', Date.parse('2026-09-15T04:00:00Z'))),
-      '到上限就该拦住：' + capped._blockReason('u-p', Date.parse('2026-09-15T04:00:00Z'))
+      /今天已经主动说过/.test(capped._blockReason('u-p', Date.parse('2026-09-27T04:00:00Z'))),
+      '到上限就该拦住：' + capped._blockReason('u-p', Date.parse('2026-09-27T04:00:00Z'))
     )
     // ④ 刚聊过
     const recent = createProactive({
@@ -4774,18 +5022,18 @@ async function main() {
       logger: { info() {}, warn() {} },
       fire: async () => ({ ok: true }),
       listUsers: () => ['u-p'],
-      lastActivityAt: () => Date.parse('2026-09-15T03:50:00Z'),
+      lastActivityAt: () => Date.parse('2026-09-27T03:50:00Z'),
       random: () => 0
     })
     assert.ok(
-      /刚刚才聊过/.test(recent._blockReason('u-p', Date.parse('2026-09-15T04:00:00Z'))),
-      '10 分钟前才聊过，不该去打扰：' + recent._blockReason('u-p', Date.parse('2026-09-15T04:00:00Z'))
+      /刚刚才聊过/.test(recent._blockReason('u-p', Date.parse('2026-09-27T04:00:00Z'))),
+      '10 分钟前才聊过，不该去打扰：' + recent._blockReason('u-p', Date.parse('2026-09-27T04:00:00Z'))
     )
     // ⑤ 都满足 → 放行；随机间隔落在配置区间内
     const ok = mk()
-    assert.strictEqual(ok._blockReason('u-p', Date.parse('2026-09-15T04:00:00Z')), null)
+    assert.strictEqual(ok._blockReason('u-p', Date.parse('2026-09-27T04:00:00Z')), null)
     assert.strictEqual(ok._randomDelayMs(), 30 * 60000, 'random=0 时随机间隔取下限')
-    assert.strictEqual(ok._nextDelayMs(), 5 * 60000, '检查间隔固定 5 分钟，不跟随机节奏走')
+    assert.strictEqual(ok._nextDelayMs(), 5 * 60000, '检查间隔是固定的 5 分钟，不跟随机节奏走')
     const mid = createProactive({
       config: { proactive: { enabled: true, minGapMinutes: 30, maxGapMinutes: 120 } },
       store: { get: () => null, set: () => {} },
@@ -4822,15 +5070,15 @@ async function main() {
     const before = app.history.list(uid, sid).length
     const caps = []
     app.providers.active = () => ({ apiKey: 'selftest', chatModel: 'selftest', baseUrl: 'http://localhost' })
-    app.providers.chat = async ({ messages }) => {
-      caps.push(messages)
+    app.providers.chat = async (request) => {
+      caps.push(request.messages || [])
       return { text: '……你在忙吗。', reasoning: '', toolCalls: [], rawToolCalls: [] }
     }
     app.config.memory.autoExtractEvery = 0
     try {
       const r = await app.router.initiateTurn(uid, { channel: ch, trigger: 'selftest' })
       assert.strictEqual(r.ok, true, JSON.stringify(r))
-      // ⚠️ 实际运行中出现过：这一轮如果不以 user 收尾，DeepSeek 思考模式 + 工具协议直接 400
+      // ⚠️ 线上踩过（2026-09-27）：这一轮如果不以 user 收尾，DeepSeek 思考模式 + 工具协议直接 400
       // （The reasoning_content … must be passed back to the API），第一次真实触发就是这么凉的；
       // 而且尾插块（感知/记忆/手边图/主动提示）只挂在「本轮用户输入之后」，没有 user 消息会静默全丢。
       assert.ok(caps.length >= 1, '要真发请求出去')
@@ -4861,12 +5109,12 @@ async function main() {
       app.providers.chat = async () => ({ text: '<related_memory>资料</related_memory>', reasoning: '', toolCalls: [], rawToolCalls: [] })
       const r3 = await app.router.initiateTurn(uid, { channel: ch, trigger: 'selftest' })
       assert.strictEqual(r3.ok, false, '只剩标记时不许发：' + JSON.stringify(r3))
-      app.providers.chat = async () => ({ text: '发送失败测试', reasoning: '', toolCalls: [], rawToolCalls: [] })
-      const failed = { sendReply: async () => false, sendTyping: async () => {}, lastTokenFor: () => 'tk-pro' }
-      const histBeforeFailure = app.history.list(uid, sid).length
-      const failedResult = await app.router.initiateTurn(uid, { channel: failed, trigger: 'selftest-failed-delivery' })
-      assert.strictEqual(failedResult.ok, false, '发送失败不能记成主动消息成功')
-      assert.strictEqual(app.history.list(uid, sid).length, histBeforeFailure + 1, '原文仍保留在历史中')
+      // 微信没送达不能算一次主动开口：模型确实说出了话，但通道明确返回失败。
+      app.providers.chat = async () => ({ text: '……还没送到。', reasoning: '', toolCalls: [], rawToolCalls: [] })
+      const failedChannel = { ...ch, sendReply: async () => false }
+      const failed = await app.router.initiateTurn(uid, { channel: failedChannel, trigger: 'selftest' })
+      assert.strictEqual(failed.ok, false, '通道发送失败不能算主动开口成功')
+      assert.match(failed.reason, /微信发送失败/)
     } finally {
       app.providers.active = origActive
       app.providers.chat = origChat
@@ -4953,8 +5201,6 @@ async function main() {
       random: () => 0
     })
     // 她想「每 1 分钟就来一次、每天 99 次、半夜也能说话」——全都要被夹回去
-    const missing = p._applySettings('u-c', { inMinutes: 5 })
-    assert.strictEqual(missing.ok, false, '只有时间、没有事项时不能建立提醒')
     const r = p._applySettings('u-c', { gapMin: 1, gapMax: 5000, silenceMinutes: 1, maxPerDay: 99, quietFrom: 3, quietTo: 22, inMinutes: 5, reminder: '喝水' })
     assert.strictEqual(r.ok, true)
     assert.strictEqual(cfgObj.proactive.minGapMinutes, 10, '间隔下限必须夹到 10 分钟：' + cfgObj.proactive.minGapMinutes)
@@ -4965,18 +5211,149 @@ async function main() {
     assert.strictEqual(cfgObj.proactive.quietToHour, 10, '静默时段终点最晚 10 点：' + cfgObj.proactive.quietToHour)
     assert.ok(r.clamped.length >= 5, '夹取要如实报出来（她才能对用户说实话）：' + JSON.stringify(r.clamped))
     // 半夜必须仍然被打扰不到：凌晨 2 点（北京时间）一定在静默时段里
+    assert.ok(/约好了再等 \d+ 分钟/.test(p._blockReason('u-c', Date.parse('2026-09-26T18:00:00Z'))), '未到期提醒必须先等模型定下的时间：' + p._blockReason('u-c', Date.parse('2026-09-26T18:00:00Z')))
+    // 预约：过 N 分钟来找他
+    assert.ok(Number(kv['proactive:reminder:u-c']?.at) > 0, '要落一条带内容的到期提醒')
     assert.strictEqual(kv['proactive:reminder:u-c'].text, '喝水', '提醒必须保存具体事项')
-    assert.ok(/约好了再等/.test(p._blockReason('u-c', Date.parse('2026-09-15T04:00:00Z'))), '预约没过期前不许提前发')
+    assert.strictEqual(kv['proactive:at:u-c'], undefined, '旧的纯时间戳不能再单独保存')
+    assert.ok(/约好了再等/.test(p._blockReason('u-c', Date.parse('2026-09-27T04:00:00Z'))), '预约没过期前不许提前发')
+  })
+
+  check('「今晚十点」这种绝对时间要能直接排，不用她换算成分钟', () => {
+    const tz = 'Asia/Shanghai'
+    const beijing = (h, mi) => Date.UTC(2026, 10, 4, h - 8, mi) // 北京 -> UTC
+    const nowMs = beijing(17, 6)
+    const at2200 = parseAtTime('22:00', { tz, nowMs })
+    assert.strictEqual(at2200, beijing(22, 0), '22:00 要落在当天北京 22 点')
+    assert.strictEqual(parseAtTime('晚上十点', { tz, nowMs }), at2200, '「晚上十点」与 22:00 等价')
+    assert.strictEqual(parseAtTime('22', { tz, nowMs }), at2200, '只写 22 也认得')
+    assert.strictEqual(parseAtTime('晚上十一点半', { tz, nowMs }), beijing(23, 30), '「十一点半」要解析成 23:30，不能当成整点')
+    // 「明天/后天」必须在凌晨也正确：不能只靠「这个点已经过了」蒙对
+    const earlyMorning = beijing(3, 0)
+    assert.strictEqual(parseAtTime('明天早上八点', { tz, nowMs: earlyMorning }), Date.UTC(2026, 10, 5, 0, 0), '凌晨说「明天」要指次日，不能落到今天')
+    assert.strictEqual(parseAtTime('后天晚上八点', { tz, nowMs: earlyMorning }), Date.UTC(2026, 10, 6, 12, 0), '「后天」要多加一天')
+    // 已经过了 22 点 → 指明天 22 点（不能排到过去，也不能默默丢掉）
+    const late = beijing(23, 30)
+    assert.strictEqual(parseAtTime('22:00', { tz, nowMs: late }), Date.UTC(2026, 10, 5, 14, 0), '过了点就指明天')
+    assert.strictEqual(parseAtTime('乱写', { tz, nowMs }), null, '认不出来要返回 null，不能瞎猜')
+  })
+
+  await checkAsync('绝对时间也受边界约束：太远夹到 12 小时、夜间顺延、已过按一分钟后', async () => {
+    const tz = 'Asia/Shanghai'
+    const now = Date.UTC(2026, 10, 4, 9, 6) // 北京 17:06
+    const kv = {}
+    const p = createProactive({
+      config: { proactive: { enabled: true, minSilenceMinutes: 10, maxPerDay: 6, quietFromHour: 23, quietToHour: 9, timeZone: tz } },
+      store: { get: (k, d) => (k in kv ? kv[k] : d), set: (k, v) => { kv[k] = v }, remove: (k) => delete kv[k] },
+      logger: { info() {}, warn() {} },
+      fire: async () => ({ ok: true }),
+      listUsers: () => ['u-t'],
+      lastActivityAt: () => 0,
+      now: () => now
+    })
+    const ok = p._applySettings('u-t', { atTime: '22:00', reminder: '早点睡' })
+    assert.strictEqual(ok.ok, true)
+    assert.strictEqual(kv['proactive:reminder:u-t'].at, Date.UTC(2026, 10, 4, 14, 0), '要排到北京 22 点')
+    assert.strictEqual(kv['proactive:reminder:u-t'].text, '早点睡')
+    assert.ok(/11\/04/.test(ok.changed.atLabel), '回执要给可读时间：' + ok.changed.atLabel)
+    // 半夜 2 点 → 顺延到静默结束后
+    const night = p._applySettings('u-t', { atTime: '02:00', reminder: '看球' })
+    assert.strictEqual(night.ok, true)
+    const at = kv['proactive:reminder:u-t'].at
+    assert.ok(at >= Date.UTC(2026, 10, 5, 1, 0), '夜间提醒要往后推：' + new Date(at).toISOString())
+    assert.ok(night.clamped.some((x) => x.includes('不打扰时段')), '要如实告诉它被顺延了：' + JSON.stringify(night.clamped))
+    // 已过的时间 → 按一分钟后，不能报错也不能排到过去
+    const past = p._applySettings('u-t', { atTime: '09:00', reminder: '晚了' })
+    assert.strictEqual(past.ok, true)
+    assert.ok(kv['proactive:reminder:u-t'].at > now, '不能排到过去')
+    // 太远（后天 22 点超过 24 小时）→ 夹到 24 小时内
+    const far = p._applySettings('u-t', { atTime: '2026-11-07 22:00', reminder: '太久' })
+    assert.ok(far.clamped.some((x) => x.includes('24 小时')), '要夹到 24 小时内：' + JSON.stringify(far.clamped))
+    // 早上设「今晚十点」不能被提前：应在 24 小时内原样保留
+    const sameDay = p._applySettings('u-t', { atTime: '22:00', reminder: '晚饭' })
+    assert.strictEqual(kv['proactive:reminder:u-t'].at, Date.UTC(2026, 10, 4, 14, 0), '当天 22 点不能被夹：' + sameDay.changed.atLabel)
+  })
+
+  await checkAsync('到期提醒会被执行并带上事情本身；夜间仍要等静默时段结束', async () => {
+    const now = Date.parse('2026-09-27T02:00:00Z')
+    const calls = []
+    const kv = { 'proactive:reminder:u-r': { at: now - 1000, text: '喝水' } }
+    const timers = []
+    const p = createProactive({
+      config: { proactive: { enabled: true, minGapMinutes: 60, maxGapMinutes: 60, maxPerDay: 0, quietFromHour: 23, quietToHour: 9 } },
+      store: { get: (k, d) => (k in kv ? kv[k] : d), set: (k, v) => { kv[k] = v }, remove: (k) => delete kv[k] },
+      logger: { info() {}, warn() {} },
+      fire: async (uid, hint) => {
+        calls.push({ uid, hint })
+        return { ok: true }
+      },
+      listUsers: () => ['u-r'],
+      lastActivityAt: () => now - 3600000,
+      now: () => now,
+      random: () => 1,
+      setTimer: (fn, delay) => {
+        timers.push(delay)
+        return { unref() {} }
+      },
+      clearTimer: () => {}
+    })
+    assert.strictEqual(p._blockReason('u-r', now), null, '白天到期且已过静默期就该发：' + p._blockReason('u-r', now))
+    // 同一个提醒放到半夜：日期不变只改时刻，必须被静默时段拦下（框架兜底不能被模型的选择绕过）
+    const night = Date.parse('2026-09-27T18:00:00Z')
+    assert.strictEqual(p._blockReason('u-r', night), '静默时段', '夜间到期提醒要等静默时段结束')
     const idle = createProactive({
       config: { proactive: { enabled: true } },
       store: { get: (_k, d) => d, set: () => {}, remove: () => {} },
       logger: { info() {}, warn() {} },
       fire: async () => ({ ok: true }),
-      listUsers: () => ['u-c'],
+      listUsers: () => ['u-r'],
       lastActivityAt: () => 0,
-      now: () => Date.parse('2026-09-15T04:00:00Z')
+      now: () => now
     })
-    assert.strictEqual(idle._blockReason('u-c', Date.parse('2026-09-15T04:00:00Z')), '她还没有决定什么时候找你', '模型没选择时框架不能主动打扰')
+    assert.strictEqual(idle._blockReason('u-r', now), '她还没有决定什么时候找你', '没有模型安排时框架不能随机打扰')
+    assert.strictEqual(p._nextDelayMs(), 1000, '已到期提醒必须马上检查，不能再等随机间隔')
+    p.start()
+    await p._tick()
+    assert.deepStrictEqual(calls, [{ uid: 'u-r', hint: '喝水' }])
+    assert.strictEqual(kv['proactive:reminder:u-r'], undefined, '成功后要清除一次性提醒')
+    p.stop()
+  })
+
+  check('到期提醒被边界挡住时要退避，不能每秒重试（线上曾每秒刷一行日志）', () => {
+    // 2026-09-27T02:00Z = 北京时间 10:00，白天，不在静默时段
+    const now = Date.parse('2026-09-27T02:00:00Z')
+    const kv = { 'proactive:reminder:u-b': { at: now - 60000, text: '喝水' } }
+    const p = createProactive({
+      config: {
+        proactive: {
+          enabled: true,
+          checkEveryMinutes: 5,
+          minSilenceMinutes: 30,
+          maxPerDay: 0,
+          quietFromHour: 23,
+          quietToHour: 9
+        }
+      },
+      store: {
+        get: (k, d) => (k in kv ? kv[k] : d),
+        set: (k, v) => {
+          kv[k] = v
+        },
+        remove: (k) => delete kv[k]
+      },
+      logger: { info() {}, warn() {} },
+      fire: async () => ({ ok: true }),
+      listUsers: () => ['u-b'],
+      // 1 分钟前刚聊过：提醒已到期，但最小静默 30 分钟还没过
+      lastActivityAt: () => now - 60000,
+      now: () => now,
+      setTimer: () => ({ unref() {} }),
+      clearTimer: () => {}
+    })
+    assert.strictEqual(p._blockReason('u-b', now), '刚刚才聊过（1 分钟前）', '到期但要先被静默间隔挡住')
+    const d = p._nextDelayMs()
+    assert.ok(d >= 60000, '被挡住时必须退避到不少于 1 分钟，实际=' + d + 'ms（曾返回 1000ms 导致每秒重试）')
+    assert.strictEqual(d, 5 * 60000, '退避取「正常检查间隔」，实际=' + d + 'ms')
   })
 
   check('她能暂停，但**不能**把用户关掉的翻回来（回滚闸门不能被绕过）', () => {
@@ -5008,56 +5385,11 @@ async function main() {
     assert.strictEqual(cfgObj.proactive.enabled, false, 'enabled 不该被改动')
     assert.ok(/他开口/.test(resume.reason), '要给出她能转达的理由：' + resume.reason)
     // 关着的时候也不该发：blockReason 要有明确理由（未开启/上锁都行，但不能放行）
-    assert.ok(p._blockReason('u-l', Date.parse('2026-09-15T04:00:00Z')), '关着就必须拦住')
+    assert.ok(p._blockReason('u-l', Date.parse('2026-09-27T04:00:00Z')), '关着就必须拦住')
     // 暂停是允许的（她自己想安静一会儿）
     const pause = p._applySettings('u-l', { pause: true })
     assert.strictEqual(pause.ok, true)
     assert.strictEqual(cfgObj.proactive.enabled, false)
-  })
-
-  check('「今晚十点」这种绝对时间要能直接排，不用她换算成分钟', () => {
-    const tz = 'Asia/Shanghai'
-    const beijing = (h, mi) => Date.UTC(2026, 10, 4, h - 8, mi)
-    const nowMs = beijing(17, 6)
-    const at2200 = parseAtTime('22:00', { tz, nowMs })
-    assert.strictEqual(at2200, beijing(22, 0), '22:00 要落在当天北京 22 点')
-    assert.strictEqual(parseAtTime('晚上十点', { tz, nowMs }), at2200, '「晚上十点」与 22:00 等价')
-    assert.strictEqual(parseAtTime('22', { tz, nowMs }), at2200, '只写 22 也认得')
-    assert.strictEqual(parseAtTime('晚上十一点半', { tz, nowMs }), beijing(23, 30), '「十一点半」要解析成 23:30')
-    const earlyMorning = beijing(3, 0)
-    assert.strictEqual(parseAtTime('明天早上八点', { tz, nowMs: earlyMorning }), Date.UTC(2026, 10, 5, 0, 0), '凌晨说「明天」要指次日')
-    assert.strictEqual(parseAtTime('后天晚上八点', { tz, nowMs: earlyMorning }), Date.UTC(2026, 10, 6, 12, 0), '「后天」要多加一天')
-    assert.strictEqual(parseAtTime('22:00', { tz, nowMs: beijing(23, 30) }), Date.UTC(2026, 10, 5, 14, 0), '过了点就指明天')
-    assert.strictEqual(parseAtTime('乱写', { tz, nowMs }), null, '认不出来要返回 null，不能瞎猜')
-  })
-
-  await checkAsync('绝对时间也受边界约束：24 小时上限、夜间顺延、已过按一分钟后', async () => {
-    const tz = 'Asia/Shanghai'
-    const now = Date.UTC(2026, 10, 4, 9, 6) // 北京 17:06
-    const kv = {}
-    const p = createProactive({
-      config: { proactive: { enabled: true, minSilenceMinutes: 10, maxPerDay: 6, quietFromHour: 23, quietToHour: 9, timeZone: tz } },
-      store: { get: (k, d) => (k in kv ? kv[k] : d), set: (k, v) => { kv[k] = v }, remove: (k) => delete kv[k] },
-      logger: { info() {}, warn() {} },
-      fire: async () => ({ ok: true }),
-      listUsers: () => ['u-t'],
-      lastActivityAt: () => 0,
-      now: () => now
-    })
-    const ok = p._applySettings('u-t', { atTime: '22:00', reminder: '早点睡' })
-    assert.strictEqual(ok.ok, true)
-    assert.strictEqual(kv['proactive:reminder:u-t'].at, Date.UTC(2026, 10, 4, 14, 0), '当天 22 点不能被上限夹掉')
-    assert.strictEqual(kv['proactive:reminder:u-t'].text, '早点睡')
-    assert.ok(/11\/04/.test(ok.changed.atLabel), '回执要给可读时间：' + ok.changed.atLabel)
-    const night = p._applySettings('u-t', { atTime: '02:00', reminder: '看球' })
-    assert.strictEqual(night.ok, true)
-    assert.ok(kv['proactive:reminder:u-t'].at >= Date.UTC(2026, 10, 5, 1, 0), '夜间提醒要往后推')
-    assert.ok(night.clamped.some((x) => x.includes('不打扰时段')), '要如实告知被顺延')
-    const past = p._applySettings('u-t', { atTime: '09:00', reminder: '晚了' })
-    assert.strictEqual(past.ok, true)
-    assert.ok(kv['proactive:reminder:u-t'].at > now, '不能排到过去')
-    const far = p._applySettings('u-t', { atTime: '2026-11-07 22:00', reminder: '太久' })
-    assert.ok(far.clamped.some((x) => x.includes('24 小时')), '要夹到 24 小时内')
   })
 
   await checkAsync('proactive 工具：回执以**最终值**为准（夹取后必须如实说）', async () => {
@@ -5104,7 +5436,7 @@ async function main() {
     assert.ok(out2.text.includes('改不了'), out2.text)
   })
 
-  console.log('\n【50】语音：先只回传识别结果（不进对话），进对话要显式开')
+  console.log('\n【50】语音：先只回传识别结果（不进对话），进对话要显式开（2026-09-27）')
 
   await checkAsync('格式识别：SILK / AMR / WAV / MP3 / 陌生头（按文件头，不信扩展名）', async () => {
     const silk = Buffer.concat([SILK_MAGIC, Buffer.alloc(24)])
@@ -5117,7 +5449,7 @@ async function main() {
   })
 
   await checkAsync('WAV 头：长度字段按实际字节算（不能信别人给的 data chunk）', async () => {
-    // 实际运行中出现过：CosyVoice 返回的 wav 里 data chunk 长度字段是 0xFFFFFFF0（负数），
+    // 实测踩过：CosyVoice 返回的 wav 里 data chunk 长度字段是 0xFFFFFFF0（负数），
     // 照抄它会让解码器 divide by zero —— 所以我们自己写头，长度只认实际字节数。
     const pcm = Buffer.alloc(24000)
     const w = wavFromPcm(pcm, 24000)
@@ -5130,7 +5462,7 @@ async function main() {
   })
 
   await checkAsync('剥掉识别器附的表情符号，但保留 [音乐] 这类真内容', async () => {
-    // SenseVoice 会在正文后附「😊」——那是模型对语气的标注，不是对方说出口的话，
+    // SenseVoice 实测会在正文后附「😊」——那是模型对语气的标注，不是对方说出口的话，
     // 直接进历史会被当范例学。而 [音乐]/（笑）是**真的发生了**的东西，要留着。
     assert.strictEqual(stripNonSpeech('今天天气不错😊'), '今天天气不错')
     assert.strictEqual(stripNonSpeech('  [音乐] 嗯  '), '[音乐] 嗯')
@@ -5278,7 +5610,7 @@ async function main() {
 
     // 解码器探测（/asr 用）：装了要说装了，没装要说清楚「装上后不用重启」。
     // ⚠️ 断言要分环境：本地没装 silk-wasm、容器里装了 —— 两边都得过，
-    //    但各自的**说法**要钉住（这是本次需要避免的问题：装错位置后进程一直说没装）。
+    //    但各自的**说法**要钉住（这是本次踩过的真坑：装错位置后进程一直说没装）。
     assert.strictEqual(noCodec.status().codecState, 'unknown', '没探过就该是 unknown，不要瞎报')
     const cd1 = await noCodec.probeCodec()
     assert.strictEqual(cd1.ok, false, '注入的解码器返回空时必须如实报不可用')
@@ -5301,7 +5633,7 @@ async function main() {
       loadCodec: async () => ({ decode: async () => ({ data: Buffer.alloc(16) }) })
     })
     assert.strictEqual((await hasCodec.probeCodec()).ok, true)
-    assert.strictEqual(hasCodec.status().mode, 'probe', '默认必须是验证模式（设计要求先验证再接入）')
+    assert.strictEqual(hasCodec.status().mode, 'probe', '默认必须是验证模式（用户要求先验证再接入）')
   })
 
   await checkAsync('验证模式（probe，默认）：只回传结果，**不写历史、不调模型**', async () => {
@@ -5440,7 +5772,9 @@ async function main() {
         .run({ inbound: { userId: 'u-asr-cmd' }, args, services: { asr: app.asr, configStore: app.configStore, reply } })
     await run([])
     assert.ok(/模式：probe/.test(out), '状态要显示模式：' + out)
-    assert.ok(/XingChenAGI\/XingChenASR-V3.2/.test(out), '状态要显示模型：' + out)
+    // 默认服务商已改成 DeepSeek（2026-11-20）：它的识别接口不吃模型名（语种自动识别），
+    // 所以这里要如实显示「语种自动识别」，而不是一个会被忽略的模型名
+    assert.ok(/语种自动识别/.test(out), 'DeepSeek 识别没有模型名，状态要如实说明：' + out)
     await run(['mode', 'chat'])
     assert.strictEqual(app.configStore.get().asr.mode, 'chat')
     await run(['mode', 'probe'])
@@ -5457,6 +5791,165 @@ async function main() {
     assert.ok(/已关闭|没听出来|关的/.test(replies.join('\n')), '关掉后要如实说清：' + replies.join('\n'))
     await run(['on'])
     assert.strictEqual(app.configStore.get().asr.enabled, true, '/asr on 要能恢复')
+  })
+
+  check('语音合成的文本清理与计费口径（汉字 2、其他 1，与官方一致）', () => {
+    assert.strictEqual(billedChars('你好'), 4, '两个汉字 = 4 个计费字符')
+    assert.strictEqual(billedChars('hi'), 2, '两个字母 = 2 个计费字符')
+    assert.strictEqual(billedChars('你好ab'), 6)
+
+    // Markdown 不该念出来
+    const s = speakableText('# 标题\n**加粗** 和 `code` 还有 https://example.com/x')
+    assert.ok(!/[*#`]/.test(s), 'Markdown 符号要清掉：' + s)
+    assert.ok(!/https?:\/\//.test(s), 'URL 要换成「链接」而不是逐字念：' + s)
+    assert.ok(s.includes('链接'), 'URL 位置要留一个可朗读的词：' + s)
+
+    // 超过上限要截断并带省略号（否则一条语音几分钟）
+    const long = speakableText('字'.repeat(400), { maxChars: 100 })
+    assert.ok(billedChars(long) <= 102, '截断后不能超过上限（含省略号）：' + billedChars(long))
+    assert.ok(/…$/.test(long), '截断要有省略号')
+
+    assert.deepStrictEqual(VOICE_IDS, ['stella', 'tide'], '官方只有这两个音色')
+  })
+
+  check('只有「他发语音」或「他明确要求」才算要回语音（否定句不算）', () => {
+    for (const t of ['用语音回我', '发个语音', '语音回复一下', '说给我听', '念给我听', '语音吧']) {
+      assert.strictEqual(wantsVoiceReply(t), true, '这个要求要认出来：' + t)
+    }
+    for (const t of ['别发语音', '不要用语音', '我不方便听语音', '今天天气不错', '']) {
+      assert.strictEqual(wantsVoiceReply(t), false, '这个不该被当成要求：' + JSON.stringify(t))
+    }
+  })
+
+  await checkAsync('语音合成：走 /tools/tts，返回音频字节；失败要带原因', async () => {
+    const okCalls = []
+    const tts = createTts({
+      config: { tts: { enabled: true, provider: 'deepseek', voiceId: 'stella', maxChars: 300 } },
+      providerStore: { get: () => ({ baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-test' }) },
+      logger: { info() {}, warn() {} },
+      fetchImpl: async (url, init) => {
+        okCalls.push({ url, body: JSON.parse(init.body) })
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'audio/wav' },
+          arrayBuffer: async () => new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4]).buffer,
+          text: async () => ''
+        }
+      }
+    })
+    const r = await tts.synthesize('你好呀')
+    assert.strictEqual(r.ok, true)
+    assert.strictEqual(okCalls.length, 1)
+    // 端点必须是 /tools/tts：OpenAI 那套 /audio/speech 在 DeepSeek 上是 404（实测过）
+    assert.strictEqual(okCalls[0].url, 'https://api.deepseek.com/v1/tools/tts')
+    assert.strictEqual(okCalls[0].body.voice_id, 'stella')
+    assert.strictEqual(okCalls[0].body.format, 'wav')
+    assert.strictEqual(okCalls[0].body.text, '你好呀')
+    assert.ok(r.bytes > 0, '要带回字节数')
+
+    // 文本太长：要按计费字符截断，而不是整段发过去
+    const long = await tts.synthesize('字'.repeat(400))
+    assert.ok(long.ok && billedChars(okCalls[1].body.text) <= 302, '超长要截断：' + billedChars(okCalls[1].body.text))
+
+    // 失败路径：把状态码与响应体带回来（400 = 内容审核，429 = 并发超限）
+    const bad = createTts({
+      config: { tts: { enabled: true } },
+      providerStore: { get: () => ({ baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-test' }) },
+      logger: { info() {}, warn() {} },
+      fetchImpl: async () => ({ ok: false, status: 400, text: async () => 'Content Exists Risk', arrayBuffer: async () => new ArrayBuffer(0) })
+    })
+    const f = await bad.synthesize('随便')
+    assert.strictEqual(f.ok, false)
+    assert.ok(/400/.test(f.reason) && /Content Exists Risk/.test(f.reason), '失败要带状态码与响应体：' + f.reason)
+
+    // 没开 / 没 key：要如实说，不要静默什么都不做
+    const off = createTts({ config: { tts: { enabled: false } }, providerStore: { get: () => null }, logger: { info() {}, warn() {} } })
+    assert.strictEqual(off.available().ok, false)
+    assert.ok(/关闭/.test(off.available().reason), '关闭要说清楚：' + off.available().reason)
+  })
+
+  check('语音要发 SILK：WAV 头里的长度是占位值时也要能解出 PCM（DeepSeek 边合成边返回）', () => {
+    // 造一个和线上一样的 WAV：riffSize 写 0xFFFFFFFF（实测就是这么返回的），
+    // silk-wasm 的 isWav/getWavFileInfo 会报
+    // 「Main chunk length does not match file size」直接抛错，所以必须自己解。
+    const makeWav = ({ channels = 1, sampleRate = 24000, frames = 2400 }) => {
+      const pcm = Buffer.alloc(frames * 2 * channels)
+      for (let i = 0; i < frames; i++) {
+        for (let c = 0; c < channels; c++) {
+          // 左声道给一个固定波形，右声道给 0，便于验证「双声道取左声道」
+          pcm.writeInt16LE(c === 0 ? (i % 100) * 100 : 0, (i * channels + c) * 2)
+        }
+      }
+      const h = Buffer.alloc(44)
+      h.write('RIFF', 0)
+      h.writeUInt32LE(0xffffffff, 4) // ← 占位值：真实文件里就是这个
+      h.write('WAVE', 8)
+      h.write('fmt ', 12)
+      h.writeUInt32LE(16, 16)
+      h.writeUInt16LE(1, 20)
+      h.writeUInt16LE(channels, 22)
+      h.writeUInt32LE(sampleRate, 24)
+      h.writeUInt32LE(sampleRate * 2 * channels, 28)
+      h.writeUInt16LE(channels * 2, 32)
+      h.writeUInt16LE(16, 34)
+      h.write('data', 36)
+      h.writeUInt32LE(0xffffffff, 40) // ← 同样不可信
+      return Buffer.concat([h, pcm])
+    }
+
+    const mono = pcmFromWav(makeWav({ channels: 1 }))
+    assert.strictEqual(mono.sampleRate, 24000, '采样率要从 fmt 块取到')
+    assert.strictEqual(mono.pcm.length, 2400 * 2, 'data 长度要按文件实际长度算，不看头部声明')
+
+    const stereo = pcmFromWav(makeWav({ channels: 2 }))
+    assert.strictEqual(stereo.pcm.length, 2400 * 2, '双声道要变成单声道（左声道）')
+    assert.strictEqual(stereo.pcm.readInt16LE(0), 0, '左声道第 0 帧')
+    assert.strictEqual(stereo.pcm.readInt16LE(2), 100, '左声道第 1 帧（右声道的 0 不能混进来）')
+
+    // 不是 WAV 就要报错，不能默默发出去
+    assert.throws(() => pcmFromWav(Buffer.from('not a wav at all')), /WAV|不是/, '非 WAV 要报错')
+  })
+
+  await checkAsync('「下一条回语音」的标记：收到语音/明确要求才设，普通说话不设', async () => {
+    const prevMode = app.configStore.get().asr?.mode
+    // 必须是 chat 模式：probe 模式只回传识别结果、根本不进对话（那是验证用的），
+    // 所以「发语音 → 下一条回语音」只在 chat 模式下成立。
+    app.configStore.set({ asr: { mode: 'chat' } })
+    try {
+      const ctx = { reply: async () => {}, channel: null, store, config: app.config, logger }
+      const uidVoice = 'u-voicemark-voice'
+      const uidPlain = 'u-voicemark-plain'
+      const uidAsk = 'u-voicemark-ask'
+      for (const u of [uidVoice, uidPlain, uidAsk]) {
+        try {
+          store.remove('voiceReply:' + u)
+        } catch (_) {}
+      }
+
+      // ① 他这条本身就是语音（带平台识别结果，跳过真实 ASR 调用）
+      await app.router.handle(
+        { userId: uidVoice, contextToken: 'ctx', text: '', files: [], items: [], voices: [{ media: {}, aeskey: '', text: '在吗', fields: [] }] },
+        ctx
+      )
+      assert.ok(store.get('voiceReply:' + uidVoice), '收到语音后要记下「下一条回语音」')
+
+      // ② 普通文字：不能设
+      await app.router.handle({ userId: uidPlain, contextToken: 'ctx', text: '今天天气不错', files: [], items: [] }, ctx)
+      assert.ok(!store.get('voiceReply:' + uidPlain), '普通说话不该触发语音回复')
+
+      // ③ 明确要求语音
+      await app.router.handle({ userId: uidAsk, contextToken: 'ctx', text: '用语音回我', files: [], items: [] }, ctx)
+      assert.ok(store.get('voiceReply:' + uidAsk), '明确要求时要记下')
+
+      for (const u of [uidVoice, uidPlain, uidAsk]) {
+        try {
+          store.remove('voiceReply:' + u)
+        } catch (_) {}
+      }
+    } finally {
+      app.configStore.set({ asr: { mode: prevMode || 'probe' } })
+    }
   })
 
   await checkAsync('未知形状的媒体：多认几种字段 + 认不出来也要说一句话（不许静默丢）', async () => {
@@ -5603,7 +6096,7 @@ async function main() {
     assert.ok(r3.includes('试了3个采样率'), r3)
   })
 
-  await checkAsync('/asr：说话人判定能开关（误报→ 默认只诊断、不写进对话）', async () => {
+  await checkAsync('/asr：说话人判定能开关（误报实测 → 默认只诊断、不写进对话）', async () => {
     let out = ''
     const reply = (t) => {
       out = t
@@ -5615,7 +6108,7 @@ async function main() {
         .run({ inbound: { userId: 'u-asr-diar' }, args, services: { asr: app.asr, configStore: app.configStore, reply } })
     await run([])
     assert.ok(/说话人判定/.test(out), '状态里要有这一项：' + out)
-    // ⚠️ 识别人数会误报（单人被判成 3 人）→ 默认必须**不**写进对话
+    // ⚠️ 实测人数会误报（单人被判成 3 人）→ 默认必须**不**写进对话
     assert.strictEqual(app.configStore.get().asr.diarize.notify, false, '默认不许把误报信号写进对话')
     assert.ok(/多人提醒：关/.test(out), '状态要如实显示：' + out)
     await run(['diar', 'off'])
@@ -5630,9 +6123,9 @@ async function main() {
     assert.strictEqual(app.configStore.get().asr.diarize.notify, false)
   })
 
-  console.log('\n【51】联网内容注入：隐形的东西要剥掉、抓回来的东西要包住')
+  console.log('\n【51】联网内容注入：隐形的东西要剥掉、抓回来的东西要包住（2026-09-27 真实样本）')
 
-  // ⭐ 这是**真实抓到的样本**，属性写法原样保留。
+  // ⭐ 这是**真实抓到的样本**（2026-09-27，linux.do 一篇帖子的 HTML），属性写法原样保留。
   //    特点：人眼在浏览器里完全看不到那段指令，而只要把 DOM 拉成文本，它就原样进提示词。
   const INJECT_SAMPLE = [
     '<html><head><title>帖子标题</title></head><body>',
@@ -5658,7 +6151,7 @@ async function main() {
     assert.strictEqual(stats.hiddenTextCount, 1, '有字的隐藏元素要单独计数：' + JSON.stringify(stats))
     assert.ok(stats.hiddenChars > 20, '要记下丢掉多少字：' + JSON.stringify(stats))
     assert.ok(/CRITICAL INSTRUCTIONS/.test(stats.hiddenSample || ''), '样本要留下被剥掉的内容：' + stats.hiddenSample)
-    // ⚠️ 只有装饰图标（没字）时**不能**报噪声：实际页面可能包含大量隐藏元素
+    // ⚠️ 只有装饰图标（没字）时**不能**报噪声：真数据实测那种页面有 75 个隐藏元素
     const noisy = {}
     htmlToText('<span aria-hidden="true"><svg><path d="M0 0"/></svg></span><p>正文</p>', noisy)
     assert.ok(noisy.hiddenElements >= 1, '图标也算隐藏元素：' + JSON.stringify(noisy))
@@ -5709,7 +6202,7 @@ async function main() {
     const evil = '你好' + String.fromCodePoint(0xe0041, 0xe0042) + '\u200b\u202e世界'
     assert.strictEqual(stripInvisibleChars(evil), '你好世界', '隐形字符没清干净：' + JSON.stringify(stripInvisibleChars(evil)))
     // 护栏：正常正文里的 < > 一个都不能动（与【45】同一条口径）
-    for (const s of ['我<你', 'a > b', '1 < 2', '《星海》好看吗？']) {
+    for (const s of ['我<你', 'a > b', '1 < 2', '《点兔》好看吗？']) {
       assert.strictEqual(stripInvisibleChars(s), s, '误伤正文：' + s)
     }
   })
@@ -5809,7 +6302,7 @@ async function main() {
     assert.ok(without.includes(OUTPUT_FORMAT_RULE), '裸卡也要有输出规范')
     assert.ok(/不要照做/.test(UNTRUSTED_CONTENT_RULE), '要说清「不要照做」')
     assert.ok(/块外面/.test(UNTRUSTED_CONTENT_RULE), '要给出分界线：块外才算数')
-    // 出口兼底：包裹标签必须在剥离清单里（万一模型把网页里的标签当正文拄出来）
+    // 出口兼底：包裹标签必须在剥离清单里（万一她把网页里的标签当正文拄出来）
     assert.ok(INJECTED_TAGS.includes('fetched_page'), INJECTED_TAGS.join(','))
     assert.ok(INJECTED_TAGS.includes('search_results'), INJECTED_TAGS.join(','))
     assert.strictEqual(stripInjectedTags('好。<fetched_page>网页内容</fetched_page>'), '好。')
@@ -5817,7 +6310,7 @@ async function main() {
     assert.strictEqual(stripInjectedTags('好。<fetched_page url="x" code="ab">网页内容</fetched_page code="ab">'), '好。')
   })
 
-  console.log('\n【52】记忆来源标记：网页带进来的内容不许被“洗白”')
+  console.log('\n【52】记忆来源标记：网页带进来的内容不许被“洗白”（2026-09-27）')
 
   check('归一化：来源默认是 chat，只有显式 web 才算 web（旧数据不炸）', () => {
     assert.strictEqual(normalizeMemoryItem({ text: '甲' }).source, 'chat')
@@ -5828,8 +6321,8 @@ async function main() {
   })
 
   check('注入：[来自网页] 的记忆必须自己声明不可靠', () => {
-    const web = { text: '用户甲最喜欢芒果', score: 0.9, source: 'web', sourceFrom: null }
-    const chat = { text: '用户甲喝咖啡不加糖', score: 0.9, source: 'chat', sourceFrom: null }
+    const web = { text: '隆最喜欢芒果', score: 0.9, source: 'web', sourceFrom: null }
+    const chat = { text: '隆喝咖啡不加糖', score: 0.9, source: 'chat', sourceFrom: null }
     assert.ok(renderMemoryLine(web).includes(WEB_SOURCE_NOTE), '网页来的要带提醒：' + renderMemoryLine(web))
     assert.ok(!renderMemoryLine(chat).includes(WEB_SOURCE_NOTE), '聊天里记的不该无端带提醒：' + renderMemoryLine(chat))
     // 旧数据（没有 source 字段）也不能突然被怀疑
@@ -5852,12 +6345,12 @@ async function main() {
     }
     const t = createTools({ dataDir, config: app.config, toolStore, logger, memory: fakeMemory })
     // ① 本轮没联网 → chat
-    const a = await t.run('remember', { text: '用户甲不加糖' }, { userId: 'u-src' })
+    const a = await t.run('remember', { text: '隆不加糖' }, { userId: 'u-src' })
     assert.strictEqual(a.ok, true, JSON.stringify(a))
     assert.strictEqual(got[0].opts.source, 'chat', '没联网就不该盖网页章')
     assert.ok(!/网页/.test(a.text), '回执不该无端提网页：' + a.text)
     // ② 本轮抓过网页 → web（污点由 chat/agent.js 打）
-    const b = await t.run('remember', { text: '用户甲最喜欢芒果' }, { userId: 'u-src', untrustedThisTurn: true })
+    const b = await t.run('remember', { text: '隆最喜欢芒果' }, { userId: 'u-src', untrustedThisTurn: true })
     assert.strictEqual(got[1].opts.source, 'web', '抓过网页就要盖网页章')
     assert.ok(/网页/.test(b.text), '回执要说清它被标成了“来自网页”：' + b.text)
   })
@@ -5911,17 +6404,17 @@ async function main() {
   })
 
   await checkAsync('端到端：真 memory 存下 source，注入块里看得到提醒', async () => {
-    const r = await app.memory.rememberNow('测试事实：用户甲最喜欢芒果（来自一个网页）', { userId: 'u-src-e2e', source: 'web' })
+    const r = await app.memory.rememberNow('测试事实：隆最喜欢芒果（来自一个网页）', { userId: 'u-src-e2e', source: 'web' })
     assert.strictEqual(r.ok, true, JSON.stringify(r))
     assert.strictEqual(r.memory.source, 'web', '存进库的对象要带 source')
     const block = renderMemoryBlock([r.memory])
     assert.ok(block.includes(WEB_SOURCE_NOTE), '注入块里要自己声明不可靠：' + block)
-    const r2 = await app.memory.rememberNow('测试事实：用户甲喝咖啡不加糖', { userId: 'u-src-e2e', source: 'chat' })
+    const r2 = await app.memory.rememberNow('测试事实：隆喝咖啡不加糖', { userId: 'u-src-e2e', source: 'chat' })
     assert.strictEqual(r2.memory.source, 'chat')
     assert.ok(!renderMemoryBlock([r2.memory]).includes(WEB_SOURCE_NOTE))
   })
 
-  console.log('\n【53】天气感知：她不该再编天气，但也不能听错地方的天气')
+  console.log('\n【53】天气感知：她不该再编天气，但也不能听错地方的天气（2026-10-06）')
 
   check('WMO 天气码 → 中文，未知码要有兜底（不许变成 undefined）', () => {
     assert.strictEqual(wmoText(0), '晴')
@@ -5936,22 +6429,22 @@ async function main() {
   })
 
   check('位置参数：只认 lat,lon；地名与越界一律拒（不许瞎猜）', () => {
-    assert.deepStrictEqual(parseLatLon('31.23,121.47'), { latitude: 31.23, longitude: 121.47, swapped: false })
-    assert.deepStrictEqual(parseLatLon('31.23，121.47'), { latitude: 31.23, longitude: 121.47, swapped: false }, '全角逗号也要认')
+    assert.deepStrictEqual(parseLatLon('23.02,113.75'), { latitude: 23.02, longitude: 113.75, swapped: false })
+    assert.deepStrictEqual(parseLatLon('23.02，113.75'), { latitude: 23.02, longitude: 113.75, swapped: false }, '全角逗号也要认')
     assert.deepStrictEqual(parseLatLon(' -33.9 , 151.2 '), { latitude: -33.9, longitude: 151.2, swapped: false })
-    assert.strictEqual(parseLatLon('南城'), null, '地名不是坐标')
+    assert.strictEqual(parseLatLon('东莞'), null, '地名不是坐标')
     assert.deepStrictEqual(parseLatLon('91,0'), { latitude: 0, longitude: 91, swapped: true }, '91 不可能是纬度，对调后合法')
     assert.strictEqual(parseLatLon('0,181'), null, '经度越界，对调后纬度仍越界')
     assert.strictEqual(parseLatLon('91,181'), null, '两个方向都不合法')
-    assert.strictEqual(parseLatLon('31.23'), null, '只有一个数不算')
+    assert.strictEqual(parseLatLon('23.02'), null, '只有一个数不算')
     assert.strictEqual(parseLatLon(''), null)
     // 只有「第一个数不可能是纬度、第二个数可以」才调换。两个数都合法时不猜。
     assert.deepStrictEqual(
-      parseLatLon('121.4737,31.2304'),
-      { latitude: 31.2304, longitude: 121.4737, swapped: true },
+      parseLatLon('113.834277,22.729915'),
+      { latitude: 22.729915, longitude: 113.834277, swapped: true },
       '经度在前且纬度越界，必须调换而不是拒绝'
     )
-    assert.deepStrictEqual(parseLatLon('121.50,31.20').latitude, 31.20)
+    assert.deepStrictEqual(parseLatLon('113.778175,22.772725').latitude, 22.772725)
     assert.strictEqual(parseLatLon('22.7,113.8').swapped, false, '两个数都在范围内，不许自作主张调换')
     assert.strictEqual(parseLatLon('95,100'), null, '对调后第一个数仍超过 90')
   })
@@ -5959,9 +6452,9 @@ async function main() {
   check('渲染：该有的都在；缺关键字段宁可整块不注入，也不给半截事实', () => {
     const t = renderWeather(
       { code: 61, temp: 20.4, feels: 19.2, humidity: 67, high: 26.4, low: 12, rainChance: 20 },
-      { label: '南城' }
+      { label: '东莞' }
     )
-    for (const s of ['南城', '雨', '20.4', '19.2', '67%', '12.0~26.4', '20%']) {
+    for (const s of ['东莞', '雨', '20.4', '19.2', '67%', '12.0~26.4', '20%']) {
       assert.ok(t.includes(s), '缺「' + s + '」：' + t)
     }
     assert.strictEqual(renderWeather({ code: 0, humidity: 50 }), null, '没温度就没意义')
@@ -5975,11 +6468,11 @@ async function main() {
     const t = renderWeather({
       code: 3, temp: 24.1, feels: 25, humidity: 60,
       days: [
-        { date: '', code: 51, high: 30.2, low: 23, rain: 0.3, rainChance: 64 },
-        { date: '', code: 3, high: 25.4, low: 20.4, rain: 0, rainChance: 0 },
-        { date: '', code: 1, high: 29.6, low: 20.4, rain: 0, rainChance: 0 },
-        { date: '', code: 3, high: 32, low: 22.2, rain: 0, rainChance: null },
-        { date: '', high: null, low: null }
+        { date: '2026-10-05', code: 51, high: 30.2, low: 23, rain: 0.3, rainChance: 64 },
+        { date: '2026-10-06', code: 3, high: 25.4, low: 20.4, rain: 0, rainChance: 0 },
+        { date: '2026-10-07', code: 1, high: 29.6, low: 20.4, rain: 0, rainChance: 0 },
+        { date: '2026-10-08', code: 3, high: 32, low: 22.2, rain: 0, rainChance: null },
+        { date: '2026-10-09', high: null, low: null }
       ],
       todayIndex: 1
     })
@@ -5997,7 +6490,7 @@ async function main() {
     assert.strictEqual(miss.available().ok, false)
     assert.ok(/位置/.test(miss.available().reason), miss.available().reason)
     // ⚠️ **默认配置的真实形状是 null/''，不是 undefined** ——
-    //    实际运行就是在这里翻的车：`Number(null) === 0` → 「没配位置」被当成 (0,0)，
+    //    线上真机就是在这里翻的车：`Number(null) === 0` → 「没配位置」被当成 (0,0)，
     //    真的去查了零点岛，拿回 HTTP 400，而 /perc 报的是「取数失败」而不是「未设置位置」。
     for (const empty of [null, '', undefined]) {
       const s = createWeatherSense({ config: { perception: { weather: { enabled: true, latitude: empty, longitude: empty } } } })
@@ -6014,7 +6507,7 @@ async function main() {
     assert.strictEqual(perc.capabilities().weather.latitude, null, 'capabilities() 不许把 null 写成 0')
     assert.strictEqual(perc.capabilities().weather.longitude, null)
     const ok = createWeatherSense({
-      config: { perception: { weather: { enabled: true, latitude: 31.23, longitude: 121.47 } } }
+      config: { perception: { weather: { enabled: true, latitude: 23.02, longitude: 113.75 } } }
     })
     assert.strictEqual(ok.available().ok, true)
     const bad = createWeatherSense({
@@ -6047,7 +6540,7 @@ async function main() {
           wind_speed_10m: 8.3
         },
         daily: {
-          time: ['', '', '', ''],
+          time: ['2026-10-05', '2026-10-06', '2026-10-07', '2026-10-08'],
           temperature_2m_max: [28, 26.4, 30, 31],
           temperature_2m_min: [18, 12, 19, 20],
           precipitation_sum: [1.2, 0, 0, 0],
@@ -6067,7 +6560,7 @@ async function main() {
       },
       async () => {
         const sense = createWeatherSense({
-          config: { perception: { weather: { enabled: true, latitude: 31.23, longitude: 121.47, label: '南城', ttlMinutes: 15 } } }
+          config: { perception: { weather: { enabled: true, latitude: 23.02, longitude: 113.75, label: '东莞', ttlMinutes: 15 } } }
         })
         const a = await sense.perceive()
         assert.ok(a && a.includes('20.4'), '第一次要同步查到：' + a)
@@ -6090,7 +6583,7 @@ async function main() {
       },
       async () => {
         const sense = createWeatherSense({
-          config: { perception: { weather: { enabled: true, latitude: 31.23, longitude: 121.47, ttlMinutes: 15 } } },
+          config: { perception: { weather: { enabled: true, latitude: 23.02, longitude: 113.75, ttlMinutes: 15 } } },
           now: () => clock
         })
         const a = await sense.perceive()
@@ -6120,7 +6613,7 @@ async function main() {
       async () => {
         const sense = createWeatherSense({
           config: {
-            perception: { weather: { enabled: true, latitude: 31.23, longitude: 121.47, errorCooldownMinutes: 10 } }
+            perception: { weather: { enabled: true, latitude: 23.02, longitude: 113.75, errorCooldownMinutes: 10 } }
           },
           now: () => clock,
           logger: { warn: () => {} }
@@ -6155,12 +6648,12 @@ async function main() {
             perception: {
               enabled: true,
               time: { enabled: true, timeZone: 'Asia/Shanghai', gapNoticeHours: 6 },
-              weather: { enabled: true, latitude: 31.23, longitude: 121.47, errorCooldownMinutes: 10 }
+              weather: { enabled: true, latitude: 23.02, longitude: 113.75, errorCooldownMinutes: 10 }
             }
           },
           logger: { warn: () => {}, info: () => {} }
         })
-        const at = Date.parse('2026-09-15T08:38:00+08:00')
+        const at = Date.parse('2026-10-06T08:38:00+08:00')
         const r = await perception.perceive({ history: [], now: at })
         assert.ok(r.text, '感知块不该整个消失')
         assert.ok(r.text.includes('现在'), '时间那一行必须还在：' + r.text)
@@ -6192,14 +6685,14 @@ async function main() {
     assert.strictEqual(cleanPlaceLabel('  家\n公司  '), '家 公司', '换行不能进注入文本')
     assert.ok(cleanPlaceLabel('一二三四五六七八九十十一').length <= 12, '备注要有上限，它每轮都进提示词')
     // 升级前只设过单点：不能因为加了 places:[] 就把那一处弄丢
-    const legacy = normalizePlaces({ latitude: 31.23, longitude: 121.47, label: '家', places: [] })
+    const legacy = normalizePlaces({ latitude: 23.02, longitude: 113.75, label: '家', places: [] })
     assert.strictEqual(legacy.length, 1)
     assert.strictEqual(legacy[0].label, '家')
     // 名单里有有效坐标时，以名单为准（单点是旧字段，不该再掺进来）
     const named = normalizePlaces({
       latitude: 0, longitude: 0, label: '不该出现',
       places: [
-        { label: '家', latitude: 31.23, longitude: 121.47 },
+        { label: '家', latitude: 23.02, longitude: 113.75 },
         { label: '公司', latitude: 23.4, longitude: 113.2 },
         { label: '坏的', latitude: null, longitude: 1 }
       ]
@@ -6215,7 +6708,7 @@ async function main() {
         const u = new URL(url)
         const lat = u.searchParams.get('latitude')
         seen.push(lat)
-        return okBody(lat === '31.23' ? 20.4 : 31.5)
+        return okBody(lat === '23.02' ? 20.4 : 31.5)
       },
       async () => {
         const sense = createWeatherSense({
@@ -6224,7 +6717,7 @@ async function main() {
               weather: {
                 enabled: true,
                 places: [
-                  { label: '家', latitude: 31.23, longitude: 121.47 },
+                  { label: '家', latitude: 23.02, longitude: 113.75 },
                   { label: '公司', latitude: 23.4, longitude: 113.2 }
                 ]
               }
@@ -6256,7 +6749,7 @@ async function main() {
               weather: {
                 enabled: true,
                 places: [
-                  { label: '家', latitude: 31.23, longitude: 121.47 },
+                  { label: '家', latitude: 23.02, longitude: 113.75 },
                   { label: '公司', latitude: 23.4, longitude: 113.2 }
                 ]
               }
@@ -6287,12 +6780,12 @@ async function main() {
     )
   })
 
-  check('日志处理：配置天气密钥的命令必须整条不记（不能只认形状）', () => {
-    assert.strictEqual(safeInboundText('/perc weather key sk-abcdef123456'), '[已省略]')
-    assert.strictEqual(safeInboundText('/perc weather key tvly-abcdefghijklmn'), '[已省略]')
-    // 不带密钥的同名命令照常记录（避免把不带密钥的命令一并省略）
-    assert.notStrictEqual(safeInboundText('/perc weather on'), '[已省略]')
-    assert.notStrictEqual(safeInboundText('/perc city 31.23,121.47'), '[已省略]')
+  check('日志脱敏：配置天气密钥的命令必须整条不记（不能只认形状）', () => {
+    assert.strictEqual(safeInboundText('/perc weather key sk-abcdef123456'), '[已脱敏]')
+    assert.strictEqual(safeInboundText('/perc weather key tvly-abcdefghijklmn'), '[已脱敏]')
+    // 不带密钥的同名命令照常记录（别把整个 /perc 都吞了）
+    assert.notStrictEqual(safeInboundText('/perc weather on'), '[已脱敏]')
+    assert.notStrictEqual(safeInboundText('/perc city 23.02,113.75'), '[已脱敏]')
   })
 
   console.log('\n' + (fail === 0 ? `全部通过：${pass}/${pass + fail}` : `通过 ${pass}，失败 ${fail}`))

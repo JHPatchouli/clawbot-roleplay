@@ -13,14 +13,14 @@
  *
  * 摆位：感知内容**每轮都变**，所以和「相关记忆」一样挂在用户输入之后（尾插），
  * 绝不进 system —— 一旦插在人设后面，后面的历史对话全部失去前缀缓存
- * （见 roleplay/context.js 的注释与 同类框架 的成本数据）。
+ * （见 roleplay/context.js 的注释与 AstrBot 的成本数据）。
  *
  * 已注册的能力：
  *   · `time`    —— 当前时刻（时区可配）+ 距上次说话多久（`senses/time.js`）
  *   · `weather` —— 当前天气 + 今日高低温/降水概率（`senses/weather.js`）。
  *     位置必须显式配置；provider 可插拔（默认 Open-Meteo）。
  *
- * 后续能力的现状：
+ * 后续能力的现状（2026-10-06 更新）：
  *   · 容器里**没有 ffmpeg / ffprobe / sox** → 视频抽帧仍未解决
  *   · **语音→文字已单独接入**（`src/asr/`，纯 WASM 解 SILK + 硅基流动识别，见 /asr）
  *   · 语音消息在 normalizeInbound 里已归一化（media/aeskey/duration/text），
@@ -36,7 +36,7 @@ export const ROADMAP = [
   {
     id: 'speech',
     name: '语音（语音→文字）',
-    // ：语音转文字已经**单独接入**了（它不是「每轮自动到达的事实」，而是入站输入的转换，
+    // 2026-09-27：语音转文字已经**单独接入**了（它不是「每轮自动到达的事实」，而是入站输入的转换，
     // 所以没放在感知模块里）——这里只留一句指路，免得 /perc 看着像是没做。
     note: '已接入（单独一块，不在这里）：/asr 看状态与开关'
   },
@@ -149,7 +149,7 @@ export function createPerception({ configStore, config, store, logger } = {}) {
           enabled: w.enabled !== false,
           provider: w.provider || 'open-meteo',
           // ⚠️ 用 toCoord 而不是 Number()：默认值是 null，而 Number(null) === 0，
-          //    直接把「没配位置」显示成 (0,0)（实际运行中曾经出错）。
+          //    直接把「没配位置」显示成 (0,0)（线上实测踩到）。
           // 单点字段保留，是为了旧的 /perc city 展示；真正注入看 places。
           latitude: toCoord(w.latitude),
           longitude: toCoord(w.longitude),
@@ -162,7 +162,7 @@ export function createPerception({ configStore, config, store, logger } = {}) {
   }
 
   api.register(createTimeSense({ configStore, config, store, logger }))
-  // 天气：位置必须显式配置。服务器 IP 定位得到的是
+  // 天气：位置**必须显式配置**（绝不用服务器 IP 自动定位——实测容器 IP 定位给的是
   // 部署机房的城市，不是用户的城市）。没配位置时 available() 返回 false，/perc 会如实显示。
   api.register(createWeatherSense({ configStore, config, logger }))
   return api

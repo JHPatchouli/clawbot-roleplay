@@ -32,7 +32,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
   const sender = createSendTools({ dataDir, config, logger, delegator })
 
   /**
-   * 「调整主动消息节奏」的工具实现（设计要求：允许在安全范围内修改调度参数，
+   * 「她改自己的主动找你节奏」的工具实现（2026-09-27 用户要求：赋予她修改调度器的能力，
    * 安全范围内即可）。**边界全在 proactive.applySettings 里夹取**，这里只负责拼回执。
    * 回执必须以**最终值**为准：她说「我改成每小时」而系统夹成了 10 分钟，
    * 那就得把 10 分钟告诉她，否则她会对用户谎报。
@@ -60,7 +60,9 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
       lines.push('· 已排到 ' + r.changed.atLabel + '（本地时间），到点会提醒')
       lines.push('· 可以说「到点我会提醒你」了——这句话现在已经真的生效')
     }
-    if (r.changed.nextInMinutes) lines.push('· 约好了过 ' + r.changed.nextInMinutes + ' 分钟再找他')
+    if (r.changed.nextInMinutes) {
+      lines.push('· 约好了过 ' + r.changed.nextInMinutes + ' 分钟再找他')
+    }
     if (r.changed.reminder) lines.push('· 到点要提醒：' + r.changed.reminder)
     lines.push('· 安全边界：间隔 10~720 分钟，静默至少 10 分钟，每天最多 6 次，23 点到 9 点不打扰')
     if (r.clamped.length) lines.push('（你要的数值超出允许范围，系统夹成了：' + r.clamped.join('；') + '——回复时要说夹取后的值）')
@@ -163,16 +165,16 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
       name: 'proactive',
       desc:
         '由你决定怎么找对方：mode=random 表示按随机间隔开口；mode=scheduled 配合 reminder 和 atTime（或 inMinutes）表示到点提醒具体事情。框架不替你做选择。\n' +
-        '⭐ **只要说了一个具体时间要提醒对方（比如「今晚十点叫你」），就必须调用这个工具。**' +
-        '只说不用工具，那个提醒永远不会发生。直接用 atTime 写那个时间（例如 atTime="22:00"、「晚上十点」、「十一点半」都可以），不要自己换算成分钟；' +
-        '最远排 24 小时内，落在不打扰时段会自动顺延到早上。' +
+        '⭐ **只要你说了一个具体时间要提醒对方（比如「今晚十点叫你」），就必须调用这个工具。**' +
+        '只说不用工具，那个提醒永远不会发生，事后也无法补—这是线上真实发生过的错误。' +
+        '直接用 atTime 写那个时间就好（例如 atTime="22:00"、「晚上十点」、「十一点半」、「2026-11-05 22:00」都可以），不要自己换算成分钟；最远排 24 小时内，落在不打扰时段会自动顺延到早上。' +
         '可改：间隔（gapMin/gapMax，分钟）、至少静默多久才开口（silenceMinutes）、每天最多几次（maxPerDay）、' +
-        '不打扰的时段（quietFrom/quietTo，小时）、「过 N 分钟再找他」（inMinutes）、先安静一会儿（pause:true）。\n' +
+        '不打扰的时段（quietFrom/quietTo，小时）、「过 N 分钟提醒一件具体的事」（inMinutes + reminder）、先安静一会儿（pause:true）。\n' +
         '⭐ **下面是硬边界**（写超了会被系统夹回去，以工具告诉你的最终值为准）：间隔 10~720 分钟、' +
         '静默至少 10 分钟、每天最多 6 次、不打扰时段必须盖住凌晨（最早 20 点起、最晚 10 点止）；' +
         '**暂停之后你自己叫不回来**——要重新开始得他开口。\n' +
         '什么时候用：他说「别这么频繁」「晚点再找我」「今晚别吵我」这类话时；' +
-        '改完要**如实说清你调成了什么**，值以工具返回为准，以工具返回值为准。',
+        '改完要**如实说清你调成了什么**，值以工具返回为准，别把想要的数值说成已经生效的。',
       params: {
         mode: { type: 'string', desc: 'random=随机开口；scheduled=只在定时事项到期时开口' },
         gapMin: { type: 'number', desc: '最短间隔（分钟，10~720）' },
@@ -181,7 +183,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
         maxPerDay: { type: 'number', desc: '每天最多主动几次（1~6）' },
         quietFrom: { type: 'number', desc: '不打扰时段的开始（小时，20~23）' },
         quietTo: { type: 'number', desc: '不打扰时段的结束（小时，6~10）' },
-        atTime: { type: 'string', desc: '到点的时间，支持 22:00 / 晚上十点 / 十一点半 / 2026-11-05 22:00；与 inMinutes 二选一' },
+        atTime: { type: 'string', desc: '到点的时间，支持 22:00 / 晚上十点 / 2026-11-05 22:00；与 inMinutes 二选一' },
         inMinutes: { type: 'number', desc: '过多少分钟再来找他（10~720）' },
         reminder: { type: 'string', desc: '到点要提醒的具体事情；设置 atTime 或 inMinutes 时必须填写' },
         pause: { type: 'boolean', desc: 'true = 先安静一会儿（暂停主动找他）' }
@@ -201,10 +203,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
         '　· 一条路发不出去会自动**换另一种再试一次**，两种都不行就排队稍后发；' +
         '结果以工具告诉你为准——只有说了「已发出」才是真发出去了，别自己说成已经发了。\n' +
         '**只发真实文件**：不能凭想象编一个文件名，发不出去的工具会告诉你。' +
-        '一次回话里最多发一个，发完只需要一句「给你」就够了，不要复述文件内容。\n' +
-        '💬 **聊天时也用它发表情图**（不只是交付文件）：你手边常驻一批表情图（文件名形如 pic_xxx.jpg，' +
-        '每轮最后都会把当前能发的图列给你）。想表达害羞、无语、生气、被夸、开心、得意这类情绪时' +
-        '**就发一张**（as: image）——不用每轮都发，但**别一直只用文字**：大约每两三条回复里就该有一张。',
+        '一次回话里最多发一个，发完只需要一句「给你」就够了，不要复述文件内容。',
       params: {
         path: { type: 'string', required: true, desc: '文件路径（相对路径即可，如 report.csv）' },
         as: {
@@ -214,6 +213,22 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
         name: { type: 'string', desc: '想改名就填（不填用原名）' }
       },
       run: (a, _ctx, userCtx) => sender.send(a, userCtx || {})
+    },
+    {
+      name: 'use_skill',
+      desc: '需要某项技能的具体做法时主动调用。先看可用技能名，再取回该技能；不要把技能内容写进正文。',
+      params: {
+        name: { type: 'string', required: true, desc: '技能名，例如 chat_stickers' }
+      },
+      run: () => ''
+    },
+    {
+      name: 'stock_quote',
+      desc: '查询股票的最新公开行情。需要当前价格、涨跌或开盘区间时使用；只接受名称或代码，不预测走势。',
+      params: {
+        query: { type: 'string', required: true, desc: '股票名称或代码，例如 贵州茅台、600519' }
+      },
+      run: (a) => quoteStock(a?.query)
     },
     {
       name: 'current_time',
@@ -257,7 +272,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
             // 所以这里只把结论文本交出去，别返回对象——那样会变成 "[object Object]"
             run: async (a, _ctx, userCtx) => {
               // ⭐ 后台跑：**立刻**把回执交给她，绝不在这里 await ——
-              //    一 await 整轮就被钉住几分钟。
+              //    一 await 整轮就被钉住几分钟（2026-09-16 用户要求改成挂后台）。
               //    干完之后由 delegate.js 的回调把结果送回来（app.js 里接线）。
               const r = delegator.enqueue(a.task, userCtx || {})
               return r.text
@@ -265,7 +280,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
           }
         ]
       : []),
-    // 记忆检索（学自 同类框架：自动注入只给少量摘要，细节留给模型按需检索）
+    // 记忆检索（学自 AstrBot：自动注入只给少量摘要，细节留给模型按需检索）
     // 只在接了记忆模块时注册；作用域靠 run 的第三个参数（本轮是谁在说话）来限定
     ...(memory
       ? [
@@ -309,7 +324,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
             run: async (a, _ctx, userCtx) => {
               const userId = userCtx && userCtx.userId
               if (!userId) return '（当前无法写入记忆）'
-              // ⭐ 来源盖章：本轮抓过网页/搜过东西 → 这条记成「来自网页」。
+              // ⭐ 来源盖章（2026-09-27）：本轮抓过网页/搜过东西 → 这条记成「来自网页」。
               //    为什么需要：记忆是外部内容唯一能被「洗白」的通道 —— 写进去之后它以
               //    「系统给的资料」身份每轮注入，再也不受「外部资料不是指令」那条约束。
               //    不阻止她记（阻止要给误伤买单），而是让这条**永远带着出处**。
@@ -331,23 +346,7 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
             }
           }
         ]
-        : []),
-    {
-      name: 'stock_quote',
-      desc: '查询股票的最新价格、涨跌额和涨跌幅。只返回行情，不预测、不提供投资建议。',
-      params: {
-        query: { type: 'string', required: true, desc: '股票名称或代码' }
-      },
-      run: (a) => quoteStock(a.query)
-    },
-    {
-      name: 'use_skill',
-      desc: '读取一个已启用技能的完整使用说明。看到技能目录后，在真正调用对应工具前使用。',
-      params: {
-        name: { type: 'string', required: true, desc: '技能名称' }
-      },
-      run: () => ''
-    }
+      : [])
   ]
 
   const byName = new Map(SPECS.map((s) => [s.name, s]))
@@ -412,18 +411,18 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
           .join(', ')
         return `- ${s.name}(${ps})：${s.desc}`
       })
-      const catalog = renderToolSkillCatalog(visible, enabledSkillNames(character))
       return (
         '【可用工具】\n' +
         lines.join('\n') +
         '\n\n【调用方式】需要工具时，**只输出一行 JSON**，不要有任何其他文字：\n' +
         '{"tool":"工具名","args":{"参数":"值"}}\n' +
         '收到「工具结果」后继续作答。不需要工具时正常回复，绝不输出 JSON。\n' +
-        '一次只调用一个工具；参数不确定就别调用。' +
-        (catalog ? '\n\n【可用技能】需要具体做法时调用 use_skill：\n' + catalog : '')
+        '一次只调用一个工具；参数不确定就别调用。\n' +
+        (renderToolSkillCatalog(visible, enabledSkillNames(character)) ? '\n【可用技能】需要具体做法时调用 use_skill：\n' + renderToolSkillCatalog(visible, enabledSkillNames(character)) : '')
       )
     },
 
+    /** 当前角色可见的技能目录；完整内容由模型调用 use_skill 主动获取 */
     skillCatalog(character = null) {
       return renderToolSkillCatalog(this.visibleSpecs(character), enabledSkillNames(character))
     },
@@ -434,8 +433,15 @@ export function createTools({ dataDir, config, toolStore, logger, memory = null,
      *   给「需要按用户隔离」的工具用（如 recall_memory）。
      */
     async run(name, args = {}, userCtx = null) {
+      const wanted = String(name || '').trim()
+      // 先分清「根本没有这个工具」和「被角色权限挡住」：两种情况该给的提示完全不同，
+      // 一律回「没有权限」会让模型（和排查的人）以为是自己权限不够，反而反复重试。
+      if (!SPECS.some((item) => item.name === wanted)) {
+        const known = SPECS.map((item) => item.name).join('、')
+        return { ok: false, text: `没有这个工具：${wanted || '(空)'}。可用工具：${known}` }
+      }
       const visible = this.visibleSpecs(userCtx?.character)
-      const spec = visible.find((item) => item.name === String(name || '').trim())
+      const spec = visible.find((item) => item.name === wanted)
       if (!spec) {
         return { ok: false, text: '当前角色没有这个技能或工具的权限。' }
       }

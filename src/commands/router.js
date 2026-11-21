@@ -16,6 +16,8 @@ import { extractText as extractCarrier } from '../util/carrier.js'
 import { enqueue, takeFor } from '../util/outbox.js'
 import { DEFAULT_SYSTEM } from '../prompts/index.js'
 import { effectiveMaxTokens } from '../providers/catalog.js'
+import { billedChars } from '../tts/index.js'
+import { safeInboundText } from '../logger.js'
 
 const IMG_PLACEHOLDER = '[图片]'
 const VOICE_PLACEHOLDER = '[语音]'
@@ -59,6 +61,28 @@ export function voiceNoteText({ multiSpeaker } = {}) {
 }
 
 /**
+ * 他是不是在**明确要求**用语音回答（用户 2026-11-20 定的口径：只要这一条回语音）。
+ *
+ * 为什么不用模型判断：这是**通道行为**，不是聊天内容。让模型决定的话，
+ * 它每轮都得读一遍提示词、还要冒「她答应了但没做到」的风险；
+ * 用一条正则命中就设标志，说完就清，行为是确定的。
+ *
+ * 注意别把「我不方便听语音」「别发语音」当成要求——所以先排除否定。
+ */
+export function wantsVoiceReply(text) {
+  const s = String(text || '')
+  if (!s) return false
+  if (/(别|不要|不用|甭|不许)\s*(发|用|回)?\s*语音/.test(s)) return false
+  return (
+    /(用|发|回)(个|一条|条)?\s*语音/.test(s) ||
+    /语音(回复|回我|回答|说|念|读)/.test(s) ||
+    /(说|念|读)给(我|他)听/.test(s) ||
+    /语音(消息)?\s*(吧|嘛|呗)/.test(s) ||
+    /^\s*voice\s*reply\s*$/i.test(s)
+  )
+}
+
+/**
  * 验证模式（probe）的回执文案（纯函数，便于自检钉住：上线第一版在此踩了一次「人数没打出来」）。
  *
  * 规则：**只在真的数出人数时才提**（数不出来就不说，不猜）；拿到 1 也说 1 ——
@@ -78,10 +102,10 @@ export function probeReplyText({ text, format, sampleRate, ms, attempts, model, 
 /**
  * 对方是不是在「明确要求记住」。
  *
- * 为什么要单独认这个：这类请求不能等周期、也不该被长度阈值挡掉——
- * 明确要求就是「你记着 xx」，拖到 6 轮后、或者因为字数不够被丢都不可以。
+ * 为什么要单独认这个（2026-09-12）：这类请求不能等周期、也不该被长度阈值挡掉——
+ * 用户原话就是「你记着 xx」，拖到 6 轮后、或者因为字数不够被丢都不可以。
  * 模型那边有 `remember` 工具，但**工具调用是模型的自主选择、有随机性**
- * （同一句话两次结果不同：一次记了、一次只回「……嗯」），
+ * （实测同一句话两次结果不同：一次记了、一次只回「……嗯」），
  * 所以这里再加一道**不依赖模型**的兜底：命中就当场抽一次，并把阈值调低。
  *
  * 排除「我记着/我记住了」（那是对方在说自己），所以用后顾断言把他们挡掉。
@@ -92,6 +116,46 @@ export function looksLikeRememberRequest(text) {
 
 export function createRouter({ services }) {
   const byName = new Map()
+
+  /** 诊断隔离标记文件：存在时测试对话不再污染正常会话与记忆 */
+  const DIAG_FLAG = () => path.join(services.dataDir || 'data', 'diag-isolate')
+  const DIAG_SESSION_ID = '__diag__'
+  function isDiagIsolated() {
+    try {
+      return fs.existsSync(DIAG_FLAG())
+    } catch (_) {
+      return false
+    }
+  }
+
+  /**
+   * 「这一条要回语音」的一次性标记。
+   *
+   * 口径（用户 2026-11-20 定）：**只有**「他这条是语音」或「他明确要我语音回」时，
+   * 下一条回复才用语音；发一次就清掉，不记住、不连续用。
+   *
+   * 为什么存 store 而不是内存：重启一次就丢的话，他明明发了语音，
+   * 服务刚好在那一秒重启，回复就变成文字了——行为要可预期。
+   */
+  function markVoiceReply(userId, reason) {
+    if (!userId) return
+    try {
+      services.store?.set?.('voiceReply:' + userId, { at: Date.now(), reason: String(reason || '') })
+    } catch (_) {}
+  }
+
+  /** 取出并**立刻删除**标记（一次性语义：拿过就没了，失败也不留到下一轮） */
+  function takeVoiceReply(userId) {
+    if (!userId) return null
+    const key = 'voiceReply:' + userId
+    try {
+      const v = services.store?.get?.(key, null)
+      if (v) services.store?.remove?.(key)
+      return v || null
+    } catch (_) {
+      return null
+    }
+  }
 
   function register(cmd) {
     if (!cmd || !cmd.name) return
@@ -228,15 +292,15 @@ export function createRouter({ services }) {
       const all = services.history.list(userId, sid)
       // 水位线记「最后抽到的那条消息的指纹」，**绝不能用 all.length**。
       //
-      // 需要避免的问题：历史是 40 条滑窗
+      // 踩过的坑（2026-09-17，用户原话「感觉有点学不会的样子」）：历史是 40 条滑窗
       // （chat/history.js 的 MAX_TURNS=40），窗口满之后 all.length 恒为 40，
       // 而水位线记的正是 all.length → `all.slice(mark)` 从此永远是空的 0 条，
       // 日志里只剩「无新增消息，跳过自动抽取」，**抽取永久停摆**。
-      // 实际运行中：10:35 之后再没有任何一条记忆入库（「无新增」19 次），
+      // 线上实测：2026-09-14 10:35 之后再没有任何一条记忆入库（「无新增」19 次），
       // 用户那三天教的东西（含「以后回复先发文字再带图」）全部没进记忆 ——
       // 表现就是「教了也学不会」，因为**根本没记住**。
       //
-      // 水位线记录最后处理的消息，而不是已处理的消息数量。
+      // 与 2026-09-12 那次同源，教训一致：**水位线要绑「抽到哪条」，不能绑「抽了几条」。**
       const wmKey = 'memSeen:' + userId + ':' + sid
       const seen = services.store.get(wmKey, null)
       let fresh = all
@@ -252,12 +316,12 @@ export function createRouter({ services }) {
       }
       const maxChars = memCfg.maxExtractChars ?? 4000
       // ⚠️ 必须先把**真实时间**拼进给抽取器的文本，否则它看不到任何时间信息，
-      // 只能靠正文猜——曾写出过「凌晨一点多」这种无从核实的时间。
+      // 只能靠正文猜——实测就写出过「凌晨一点多」这种无从核实的时间。
       // 时间不可信的消息（从旧客户端导入、源文件没带时间）不会被加上前缀。
       const { text: conv, from, to } = toExtractText(fresh, { maxChars })
       // ⚠️ 水位线必须**在确认要抽之后**才推进。
       //
-      // 需要避免的问题：原来这行写在调用抽取之前，而抽取内部还有一道
+      // 踩过的坑（2026-09-12 实测）：原来这行写在调用抽取之前，而抽取内部还有一道
       // extractMinChars（默认 200 字）闸门。于是短句聊天时会出现
       // 「增量不到 200 字 → 抽取被跳过 → 但水位线已经推进」= 这批消息**永远抽不到**。
       // 日志上的表现最坑人：一直只有「记忆抽取跳过」，再也不出现「自动新增」，
@@ -362,7 +426,8 @@ export function createRouter({ services }) {
   /**
    * 她「手边能发的图」清单（每轮直接摆进上下文）。
    *
-   * 为什么要这么做：实际运行中带图的轮次比例较低。一个原因是发现成本：模型需要先 `file_list`
+   * 为什么要这么做（2026-09-27，用户反馈「对话带图频次有点低」）：实测线上 218 轮里
+   * 只有 21 轮带图（≈9.6%）。一个很实际的原因是**发现成本**——她得先 `file_list`
    * 看一眼有哪些图、再 `send_file`，而一次闲聊的工具往返上限只有 3 轮，为一张图
    * 多跑一轮不划算，于是干脆只说话。把文件名直接给她，这一步摩擦就没了。
    *
@@ -387,8 +452,7 @@ export function createRouter({ services }) {
       return (
         '现在手边能发的图：' +
         shown.join('、') +
-        (uniq.length > shown.length ? '（共 ' + uniq.length + ' 张）' : '') +
-        '。想发就直接 send_file（as: image），不用先去 file_list 查'
+        (uniq.length > shown.length ? '（共 ' + uniq.length + ' 张）' : '')
       )
     } catch (_) {
       return null
@@ -396,12 +460,12 @@ export function createRouter({ services }) {
   }
 
   /**
-   * 把入站语音转成文字。
+   * 把入站语音转成文字（2026-09-27）。
    *
    * 为什么必须有这一步：`if (!text)` 分支以前只处理 images/files/videos，
    * **「只有语音没有文字」的消息会被静默丢弃**——对方发语音什么都得不到，比报错更糟。
    * 失败也**不能丢消息**：要把可读的原因回给对方，并把 voice_item 的字段名带进日志/回复
-   * 回复中带上 voice_item 的字段名，便于确认实际结构。
+   * （协议文档没公开语音 item 的确切字段，这句话就是排查入口，见 docs §10.41）。
    */
   async function transcribeVoices(inbound, context) {
     const voices = inbound.voices || []
@@ -473,7 +537,7 @@ export function createRouter({ services }) {
   }
 
   /**
-   * 验证模式（`asr.mode='probe'`，用户 要求）：只把识别结果**回传给他看**。
+   * 验证模式（`asr.mode='probe'`，用户 2026-09-27 要求）：只把识别结果**回传给他看**。
    *
    * 为什么单独一条路而不直接进对话：先把「语音能不能收到、能不能解析、识得准不准」验证干净，
    * 再决定它要不要进角色扮演上下文。这一条**不写历史、不调模型、不进记忆**，
@@ -487,7 +551,7 @@ export function createRouter({ services }) {
     }
     const l = services.asr.last() || {}
     // ⚠️ `transcribeVoices` 返回的 speakers 是**数字**（最多几个人），不是对象——
-    //    第一版当成对象取 `.count`，于是「人数已经数出来了但回执里看不见」（实际运行中抓到的）
+    //    第一版当成对象取 `.count`，于是「人数已经数出来了但回执里看不见」（线上实测抓到的）
     return context.reply(
       probeReplyText({
         text: r.text,
@@ -511,9 +575,68 @@ export function createRouter({ services }) {
     }
     return handleChat(inbound, context, {
       voiceText: r.text,
-      // 人多提醒默认关（识别人数会误报），只有 /asr diar notify on 时才注入
+      // 人多提醒默认关（实测人数会误报），只有 /asr diar notify on 时才注入
       multiSpeaker: (r.speakers || 0) > 1 && services.config.asr?.diarize?.notify === true
     })
+  }
+
+  /**
+   * 把这一轮回复投递出去：该回语音就回语音，否则照旧发文字。
+   *
+   * 铁律：**内容不能因为「换了个投递方式」而消失**。
+   * 所以合成失败、发送失败、文本过长、功能被关——全部**回退成文字**，
+   * 而不是让这条回复只留一行日志。语音只是形态，话必须送到。
+   *
+   * ⚠️ 2026-11-20 实测的坑：iLink 通道的语音消息**发出去 ret=0、有 message_id，
+   *    但微信客户端永远不显示**（连「把用户自己那条语音的原始字节原样发回去」都不显示，
+   *    所以不是编码/码率问题，是这个通道不出站 voice 消息）。
+   *    因此默认 **`tts.alsoSendText !== false` 时先发文字保底**，再尝试语音：
+   *    宁可多一条文字，也不能让整句话凭空消失。
+   *    等哪天确认语音能送达，把 `tts.alsoSendText` 设成 false 就是纯语音了。
+   */
+  async function deliverReply({ inbound, context, replyText }) {
+    const pending = takeVoiceReply(inbound.userId)
+    if (!pending) return context.reply(replyText)
+
+    const tts = services.tts
+    const c = services.config.tts || {}
+    const backToText = (why) => {
+      if (why) services.logger.warn('[tts] ' + why + '，这一条改回文字')
+      return context.reply(replyText)
+    }
+    if (!tts) return backToText('服务端没接语音合成模块')
+    if (c.enabled === false) return backToText('语音合成已关闭（/tts on 打开）')
+    if (!context.channel?.sendVoice) return backToText('当前通道不支持发语音')
+
+    // 太长不念：语音念到一半截断等于把话砍掉一半，宁可整条发文字
+    const maxChars = Number(c.maxChars) || 300
+    const chars = billedChars(replyText)
+    if (chars > maxChars) return backToText('回复太长（' + chars + ' 计费字符 > 上限 ' + maxChars + '）')
+
+    // 先发文字保底（语音是否能送达目前不可信，文字是唯一确定到得了的形态）
+    const alsoText = c.alsoSendText !== false
+    let textDelivered = null
+    if (alsoText) textDelivered = await context.reply(replyText)
+
+    const t = await tts.synthesize(replyText)
+    if (!t.ok) {
+      if (alsoText) return textDelivered
+      return backToText('合成失败：' + (t.reason || '未知原因'))
+    }
+
+    try {
+      await context.channel.sendVoice(inbound.userId, t.buffer, inbound.contextToken, {})
+      services.logger.info(
+        '[tts] 已用语音回复（触发原因=' + (pending.reason || '-') + '，' + t.bytes + 'B，' + t.ms + 'ms' + (alsoText ? '，同时发了文字保底' : '') + '）'
+      )
+      return true
+    } catch (e) {
+      if (alsoText) {
+        services.logger.warn('[tts] 语音没发出去（文字已送达）：' + e.message)
+        return textDelivered
+      }
+      return backToText('语音发送失败：' + e.message)
+    }
   }
 
   /** 聊天处理：只有这里写入会话历史 */
@@ -528,9 +651,22 @@ export function createRouter({ services }) {
     const userTextForTurn = inbound.text || voiceText
     const character = getCurrentCharacter(services.store, inbound.userId)
     const session = services.chatSessions.current(inbound.userId)
-    const sid = session.id
+    // 诊断隔离（用户 2026-11-21 要求：测试研究期间**不能污染**正常对话）：
+    //   `data/diag-isolate` 存在时，本轮走一个独立会话 `__diag__`：
+    //   · 历史只写在这个会话里，不会接上之前的话题、也不会被后续正常对话看到
+    //   · 不召回记忆、不注入前情总结、不触发记忆抽取 —— 测试内容不会变成「她记住的事」
+    const isolated = isDiagIsolated()
+    const sid = isolated ? DIAG_SESSION_ID : session.id
+
+    // 「这一条回语音」的两个触发点（用户 2026-11-20 定的口径，只有这两种）：
+    //   ① 他这条本身就是语音（发语音的人多半也在听语音）
+    //   ② 他明确说要语音（「用语音回我」「说给我听」）
+    // 说明：标记在这里设下，本轮回复后立刻清掉 —— 只影响**下一条**，不连续、不记忆。
+    if (voiceText) markVoiceReply(inbound.userId, 'voice-in')
+    else if (wantsVoiceReply(inbound.text)) markVoiceReply(inbound.userId, 'requested')
+
     services.logger.info(
-      '[chat] 进入 handleChat images=' + images.length + ' voice=' + (voiceText ? voiceText.length + '字' : '无') + ' model=' + (cfg?.chatModel || '-') + ' 角色=' + (character ? character.name : '(无)') + ' 会话=' + session.name
+      '[chat] 进入 handleChat images=' + images.length + ' voice=' + (voiceText ? voiceText.length + '字' : '无') + ' model=' + (cfg?.chatModel || '-') + ' 角色=' + (character ? character.name : '(无)') + ' 会话=' + (isolated ? '__diag（隔离）' : session.name)
     )
 
     if (!cfg?.apiKey || !cfg?.chatModel) {
@@ -588,7 +724,7 @@ export function createRouter({ services }) {
       const memoryPlacement = memCfg.memoryPlacement === 'system' ? MEMORY_PLACEMENT.SYSTEM : MEMORY_PLACEMENT.TAIL
       let memoryText = null
       let summaryText = null
-      if (character) {
+      if (character && !isolated) {
         if (memCfg.injectMemories !== false && services.memory && userText) {
           memoryText = await services.memory.recall(userText, { userId: inbound.userId, characterId: character.id, sessionId: sid })
           if (memoryText) services.logger.info('[chat] 注入相关记忆')
@@ -656,8 +792,8 @@ export function createRouter({ services }) {
                 sendFile: (name, buf) => context.channel.sendFile(inbound.userId, buf, name, inbound.contextToken),
                 // ⚠️ 签名必须与 send_file 工具的调用一致：它两条通道都按 `fn(name, buf)` 调。
                 //    曾经这里是 `(buf) => sendImage(uid, buf, ...)`，于是工具传进来的 **name 被当成图片内容**
-                //    上传（「photo.jpg」→ AES 补齐正好 16 字节），CDN 直接 500：
-                //    实际表现就是「图片通道从来发不出去、一直退化成文件」（已发送图片 = 0 次）。
+                //    上传（「chino4.jpg」→ AES 补齐正好 16 字节），CDN 直接 500：
+                //    线上表现就是「图片通道从来发不出去、一直退化成文件」（已发送图片 = 0 次）。
                 sendImage: (_name, buf) => context.channel.sendImage(inbound.userId, buf, inbound.contextToken)
               }
             : {})
@@ -669,12 +805,12 @@ export function createRouter({ services }) {
         ? await services.agent.run(runArgs)
         : await providers.chat({ messages, maxTokens: runArgs.maxTokens, temperature: runArgs.temperature })
       // ⚠️ 日志要记**模型真正返回的长度**，不是回给用户的文案长度。
-      // 曾经出错：原来直接记 replyText.length，占位文案 `（模型未返回内容）` 是 9 字，
+      // 踩过：原来直接记 replyText.length，占位文案 `（模型未返回内容）` 是 9 字，
       // 于是日志写「模型返回 text=9字」，看着像「模型说了 9 个字」，
-      // 按 text=0字 去检索一条都搜不到。
+      // 按 text=0字 去检索一条都搜不到（2026-09-14 就因此白查一轮）。
       const modelText = (res && res.text) || ''
       // 注入块（相关记忆 / 感知）是**系统给她的资料**，不是她说的话。
-      // 实际运行中：模型把 `<related_memory>` 当正文吐了出来，标记直接发送到了聊天中。
+      // 线上实测（2026-09-16）：她把 `<related_memory>` 当正文吐了出来，标记直接发到了微信。
       // 提示词已加禁令（第一道），这里再兕一道——**而且必须先于写历史**：
       // 泄漏的回复一旦进了会话历史，就会被当范例每轮喂回来（自强化），越往后越难收。
       const cleanedText = stripInjectedTags(modelText)
@@ -730,18 +866,21 @@ export function createRouter({ services }) {
       //   ① 模型自己调 `remember` 工具（当场写，最准，因为它理解上下文）
       //   ② 兜底：若模型没调，就当场抽一次（不等周期、阈值放宽）
       // 必须互斥——两条都跑会写出**同一个事实的两个版本**（「隆一般六点下班」/「用户一般六点下班」），
-      // 措辞不同、余弦到不了去重阈值，就会留下两条重复记忆（实际运行中出现过）。
+      // 措辞不同、余弦到不了去重阈值，就会留下两条重复记忆（实测踩过）。
       const wroteByTool = trace.some((t) => t.name === 'remember' && t.ok)
-      scheduleMemoryExtract({
-        character,
-        userId: inbound.userId,
-        sid,
-        memCfg,
-        force: !wroteByTool && looksLikeRememberRequest(userText)
-      })
+      // 隔离模式下不抽取：测试时说的话不能变成她「记住」的长期记忆
+      if (!isolated) {
+        scheduleMemoryExtract({
+          character,
+          userId: inbound.userId,
+          sid,
+          memCfg,
+          force: !wroteByTool && looksLikeRememberRequest(userText)
+        })
+      }
 
       await context.typingEnd?.()
-      const delivered = await context.reply(replyText)
+      const delivered = await deliverReply({ inbound, context, replyText })
       if (delivered === false) {
         await context.reply('⚠️ 这条回复刚才没有发送成功，已保留，通道恢复后会补发。')
       }
@@ -798,18 +937,39 @@ export function createRouter({ services }) {
       return
     }
 
+    // 命令访问控制：配置类命令（改 Key / 导出密钥 / 清记忆）只能由指定用户执行。
+    // 未配置白名单时保持旧行为（单机自用），但会在启动日志里警告。
+    const allowedIds = (services.config.security?.allowedUserIds || []).map((x) => String(x))
+    const commandAllowed =
+      allowedIds.length === 0 ||
+      allowedIds.includes(String(inbound.userId)) ||
+      // 查自己的 ID 必须对所有人开放，否则新用户无法申请进白名单
+      /^\/\s*(whoami|ping)\b/i.test(text)
+
     // 菜单数字选择 → 命令路径
     if (/^\d+$/.test(text)) {
       const s = services.sessions?.get(inbound.userId)
       const opt = s && s.options ? s.options[Number(text) - 1] : null
       if (opt) {
         services.sessions.clear(inbound.userId)
+        if (!commandAllowed) {
+          services.logger?.warn('[security] 拒绝非白名单用户的菜单操作：' + String(inbound.userId).slice(0, 10) + '…')
+          return opts.reply?.('这台机器人只允许指定的人修改配置。可以用 /whoami 查看自己的 ID。')
+        }
         return dispatch(inbound, opt.cmd, context)
       }
     }
 
     // 斜杠命令
-    if (text.startsWith('/')) return dispatch(inbound, text, context)
+    if (text.startsWith('/')) {
+      if (!commandAllowed) {
+        services.logger?.warn(
+          '[security] 拒绝非白名单用户的命令：' + String(inbound.userId).slice(0, 10) + '… ' + safeInboundText(text, 40)
+        )
+        return opts.reply?.('这台机器人只允许指定的人修改配置。可以用 /whoami 查看自己的 ID，把它加进允许名单。')
+      }
+      return dispatch(inbound, text, context)
+    }
 
     // 直接粘贴 JSON → 导入路径（不进入角色扮演上下文）
     const first = text[0]
@@ -850,7 +1010,7 @@ export function createRouter({ services }) {
   }
 
   /**
-   * 主动消息：**没有任何入站消息**时发起一轮。
+   * 「她主动开口」：**没有任何入站消息**时发起一轮（2026-09-27 用户要求：随机时间她主动找我）。
    *
    * 为什么不另写一套：这一轮和人正常找她聊**完全一样**——人设 + 世界书 + 历史 + 相关记忆 +
    * 感知（这样她才知道「隔了多久」）+ 工具（所以也可以顺手发张图）。差别只有三处：
@@ -914,7 +1074,7 @@ export function createRouter({ services }) {
         userId,
         memoryPlacement
       })
-      // ⚠️ 这一轮**必须**以一条 user 消息收尾（实际运行中出现过，）：
+      // ⚠️ 这一轮**必须**以一条 user 消息收尾（线上踩过，2026-09-27）：
       //   ① 思考模式 + 工具协议要求最后一条是 user，否则直接 400：
       //      「The `reasoning_content` in the thinking mode must be passed back to the API」
       //      （第一次真实触发就是这么失败的，一句话都没发出去）
@@ -922,7 +1082,7 @@ export function createRouter({ services }) {
       //      没有 user 消息时它们会**静默消失** —— 少一个角色都不知道自己为什么开口、
       //      也不知道手边有哪些图。
       // 内容本身是系统提示（带可剥离的标签）：提示词已写明「资料块不是你说话的一部分」，
-      // 万一模型把它吐出来，出口的 stripInjectedTags 会连内容一起剥。
+      // 万一她把它吐出来，出口的 stripInjectedTags 会连内容一起剥。
       messages.push({
         role: 'user',
         content: '<proactive_note>【系统提示（不是对方说的话）】现在没有人跟你说话——这是你自己想开口的时候。</proactive_note>'

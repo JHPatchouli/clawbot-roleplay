@@ -18,7 +18,7 @@ const inputs = samples.length
   ? samples
   : ['/help', '/status', '/whoami', '/ping', '你好，你是谁？', '/unknown']
 
-const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-sim-'))
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chinoai-sim-'))
 const configStore = new ConfigStore(dataDir)
 const logger = createLogger('warn')
 const store = new JsonStore(path.join(dataDir, 'store.json'))
@@ -37,7 +37,7 @@ async function run() {
       store,
       config: app.config,
       logger,
-      // 与运行时的 services 对齐：少了这两个，改动型命令（/max、/reply、/key…）
+      // 与真实运行时的 services 对齐：少了这两个，改动型命令（/max、/reply、/key…）
       // 在离线自检里会直接报 undefined，测不到真行为
       configStore: app.configStore,
       providers: app.providers

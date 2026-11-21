@@ -3,13 +3,13 @@
  * 文件结构完全合法、可正常显示，解码器会跳过该块。
  *
  * 块类型 'chai'（首字母小写 = ancillary，解码器应忽略）：
- *   data = <<<APP_JSON_BEGIN>>>{json}<<<APP_JSON_END>>>
+ *   data = <<<CHINOAI_JSON_BEGIN>>>{json}<<<CHINOAI_JSON_END>>>
  * 同时兼容旧式「IEND 后追加」的提取方式。
  */
 import zlib from 'node:zlib'
 
-export const BEGIN = '<<<APP_JSON_BEGIN>>>'
-export const END = '<<<APP_JSON_END>>>'
+export const BEGIN = '<<<CHINOAI_JSON_BEGIN>>>'
+export const END = '<<<CHINOAI_JSON_END>>>'
 // PNG 块类型：第1位小写=ancillary(可忽略)，第2位小写=private，
 // 第3位必须大写(reserved bit=0)，第4位小写=safe-to-copy。'chai' 第3位小写是非法 PNG！
 const CHUNK_TYPE = 'chAi'

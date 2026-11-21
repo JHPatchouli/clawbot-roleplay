@@ -35,7 +35,7 @@ export function registerDashboardCommand(router) {
       const lore = scopedCollection(store, 'lorebook', uid).list()
       // ⚠️ 这里的记忆**不按会话过滤**（全局概览），而 /mem 是会话内的。
       // 两个数字曾经直接打架（仪表盘说「忆 23」、/mem 显示 0），用户看到会以为数据丢了。
-      // 所以行里要同时给出「本会话看得到多少」，并对孤儿记忆单独提示。
+      // 所以行里要同时给出「本会话看得到多少」，并对孤儿记忆单独提示（2026-09-14 踩到）。
       const mems = services.memory ? services.memory.list(uid) : []
       const character = getCurrentCharacter(store, uid)
 
@@ -66,7 +66,7 @@ export function registerDashboardCommand(router) {
         ' · 记忆' + (byKey.memoryExtract || 0) + '/' + (byKey.memoryRecall || 0)
 
       const L = []
-      L.push('📊 ClawBot 仪表盘')
+      L.push('📊 ChinoAI 仪表盘')
       L.push('━━ 模型 ━━')
       L.push(providers.activeId + ' · ' + (pcfg && pcfg.chatModel ? pcfg.chatModel : '未配置') + ' · ' + thinkShort)
       L.push('key ' + mask(pcfg && pcfg.apiKey) + ' · 向量源 ' + (emb && emb.providerId ? emb.providerId : '(未配)'))
