@@ -25,6 +25,8 @@ ClawBot WeChat roleplay backend for character cards, long-term memory, tool call
 
 ---
 
+> **维护状态：已停止维护。** 由于 ClawBot（微信）接口的诸多限制，本项目不适合继续作为框架迭代新功能的载体。本仓库已归档，不再更新功能、处理 Issue 或 PR；现有代码与文档保留，可自行阅读、fork 与二次开发。
+
 这是一个用于学习和二次开发的角色扮演后端。实现过程中借鉴了 AstrBot 等成熟框架在机器人扩展、上下文组织和插件化方面的做法，并把这些思路收敛到 ClawBot 通道与长记忆场景中。
 
 项目不包含管理前端。模型、角色、记忆、感知和调度都通过聊天命令配置，配置保存为 JSON。这样运行依赖少，也便于直接阅读和修改源码。
@@ -186,6 +188,8 @@ node src/cli/selftest.js
 <div align="center">
 
 # ClawBot Roleplay Backend Framework
+
+> **Maintenance status: discontinued.** Due to the many limitations of the ClawBot (WeChat) interface, this project is no longer a suitable base for iterating new framework features. This repository is archived; issues and pull requests are no longer handled. The existing code and documentation remain available for reading, forking, and further development.
 
 An extensible roleplay backend for the ClawBot WeChat interface.
 
